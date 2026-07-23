@@ -1,9 +1,26 @@
+import os
+import json
+import html
 import streamlit as st
 import pandas as pd
 import yfinance as yf
-from datetime import datetime
+from datetime import datetime, timedelta
 import altair as alt
 import matplotlib.pyplot as plt
+
+
+# ----------------------
+# 0. Portfolio config (fund/ISIN mapping) - read/write, not import-cached
+# ----------------------
+def load_portfolio(path="portfolio_config.json"):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_portfolio(portfolio, path="portfolio_config.json"):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(portfolio, f, indent=4, ensure_ascii=False)
+        f.write("\n")
 
 
 # ----------------------
@@ -154,6 +171,280 @@ def build_df_trades(csv_path, dati_storici, portfolio):
 
     df_trades["price"] = price_list
     return df_trades
+
+# ----------------------
+# 2b. Add a trade from an invested amount (EUR), recovering shares from the NAV
+# ----------------------
+@st.cache_data(ttl=300, show_spinner=False)
+def get_nav_history(fund_name, portfolio, start="2020-01-01"):
+    """
+    NAV history for a single fund: Yahoo data, merged with the local
+    <ISIN>_history.csv backfill if one exists for that fund.
+    """
+    info = portfolio[fund_name]
+    df = yf.Ticker(info["ticker"]).history(start=start)[["Close"]]
+    if not df.empty and df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+
+    history_path = f"data/{info['isin']}_history.csv"
+    if os.path.exists(history_path):
+        df = merge_csv_history(info, df)
+
+    return df
+
+
+def nav_on_or_after(nav_df, date):
+    """First available NAV (Close) on or after the given date."""
+    available = nav_df.loc[nav_df.index >= pd.to_datetime(date)]
+    if available.empty:
+        raise ValueError("No NAV data available on or after this date yet.")
+    return available["Close"].iloc[0]
+
+
+def shares_from_amount(nav_df, date, amount_eur):
+    """Convert an invested amount (EUR) into a share quantity using the NAV on or after `date`."""
+    nav = nav_on_or_after(nav_df, date)
+    shares = amount_eur / nav
+    return shares, nav
+
+
+def ytd_return(nav_df):
+    """NAV-based % return since the start of the current calendar year."""
+    nav_df = nav_df.dropna(subset=["Close"])
+    if nav_df.empty:
+        return None
+    last_date = nav_df.index.max()
+    last_val = nav_df["Close"].iloc[-1]
+    year_start = pd.Timestamp(year=last_date.year, month=1, day=1)
+
+    prior = nav_df.loc[nav_df.index <= year_start]
+    if not prior.empty:
+        base_val = prior["Close"].iloc[-1]
+    else:
+        # Fund's history starts after Jan 1st this year - use its first NAV of the year instead
+        this_year = nav_df.loc[nav_df.index >= year_start]
+        if this_year.empty:
+            return None
+        base_val = this_year["Close"].iloc[0]
+
+    if base_val == 0:
+        return None
+    return (last_val / base_val - 1) * 100
+
+
+def annualized_return(nav_df, start_date):
+    """
+    CAGR (%) from start_date to the last available NAV, using the actual
+    elapsed time (fractional years), NAV-based (ignores contribution timing).
+    """
+    nav_df = nav_df.dropna(subset=["Close"])
+    if nav_df.empty:
+        return None
+
+    start_slice = nav_df.loc[nav_df.index >= pd.to_datetime(start_date)]
+    if start_slice.empty:
+        return None
+    start_val = start_slice["Close"].iloc[0]
+    start_actual_date = start_slice.index[0]
+
+    last_date = nav_df.index.max()
+    last_val = nav_df["Close"].iloc[-1]
+
+    years = (last_date - start_actual_date).days / 365.25
+    if years <= 0 or start_val == 0:
+        return None
+    return ((last_val / start_val) ** (1 / years) - 1) * 100
+
+
+def format_shares(shares):
+    """Match the trades CSV's existing number style: comma decimal, no trailing zeros."""
+    s = f"{shares:.4f}".rstrip("0").rstrip(".")
+    return s.replace(".", ",")
+
+
+def append_trade(csv_path, purchase_date, isin, shares):
+    """Append one trade row, matching the CSV's existing date/delimiter/decimal conventions."""
+    date_str = pd.to_datetime(purchase_date).strftime("%d/%m/%Y")
+    line = f"{date_str};{isin};{format_shares(shares)}"
+
+    with open(csv_path, "a", encoding="utf-8", newline="") as f:
+        f.write(f"\r\n{line}")
+
+# ----------------------
+# 2c. Discover a new ISIN/ticker not yet in the portfolio
+# ----------------------
+@st.cache_data(ttl=300, show_spinner=False)
+def search_instruments(query):
+    """Look up a ticker by ISIN or name via Yahoo Finance. Returns a list of quote dicts."""
+    if not query:
+        return []
+    return yf.Search(query, max_results=8).quotes
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_price_history(ticker, period="5y"):
+    """Plain price history for a ticker that isn't (yet) in the portfolio."""
+    df = yf.Ticker(ticker).history(period=period)[["Close"]]
+    if not df.empty and df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    return df
+
+
+# A curated universe of well-known, liquid ETFs to rank as candidates.
+# Not Yahoo's own screener: its equity screener surfaces illiquid/junk tickers with
+# nonsensical returns, and its fund screener only covers mutual funds, not ETFs -
+# so "best performer" is computed ourselves from real price history instead.
+CANDIDATE_ETF_UNIVERSE = {
+    "iShares Core MSCI World": "IWDA.L",
+    "Vanguard FTSE All-World": "VWCE.DE",
+    "iShares Core MSCI EM IMI": "EIMI.L",
+    "Invesco QQQ (Nasdaq 100)": "QQQ",
+    "SPDR S&P 500": "SPY",
+    "iShares FTSE MIB (Italy)": "CSMIB.MI",
+    "SPDR Gold Shares": "GLD",
+    "iShares Core US Aggregate Bond": "AGG",
+    "iShares MSCI Japan": "EWJ",
+    "iShares MSCI EAFE": "EFA",
+    "Technology Select Sector SPDR": "XLK",
+    "VanEck Semiconductor ETF": "SMH",
+    "iShares Global Clean Energy": "ICLN",
+    "ARK Innovation ETF": "ARKK",
+    "iShares Bitcoin Trust": "IBIT",
+}
+
+# Always shown in the candidates table, regardless of ranking, as fixed benchmarks to compare against.
+PINNED_BENCHMARKS = {
+    "Invesco QQQ (Nasdaq 100)": "QQQ",
+    "SPDR S&P 500": "SPY",
+    "iShares Core MSCI World": "IWDA.L",
+    "iShares FTSE MIB (Italy)": "CSMIB.MI",
+}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def top_candidate_etfs(n=5, period="ytd", pinned=None):
+    """
+    Best `period` performers among CANDIDATE_ETF_UNIVERSE, ranked by real price return.
+    Names in `pinned` (a name->ticker dict) are always included; the remaining slots
+    (up to n total) are filled with the next-best performers from the rest of the universe.
+    """
+    tickers = list(CANDIDATE_ETF_UNIVERSE.values())
+    try:
+        data = yf.download(tickers, period=period, group_by="ticker",
+                            auto_adjust=True, progress=False, threads=True)
+    except Exception:
+        return []
+
+    results = {}
+    for name, ticker in CANDIDATE_ETF_UNIVERSE.items():
+        try:
+            close = data[ticker]["Close"].dropna()
+        except Exception:
+            continue
+        if len(close) < 2:
+            continue
+        pct_change = (close.iloc[-1] / close.iloc[0] - 1) * 100
+        results[name] = {"name": name, "ticker": ticker, "pct_change": pct_change}
+
+    pinned = pinned or {}
+    pinned_rows = [results[name] for name in pinned if name in results]
+    pinned_names = set(pinned)
+
+    remaining = [r for name, r in results.items() if name not in pinned_names]
+    remaining.sort(key=lambda r: r["pct_change"], reverse=True)
+
+    combined = pinned_rows + remaining[:max(0, n - len(pinned_rows))]
+    combined.sort(key=lambda r: r["pct_change"], reverse=True)
+    return combined
+
+
+def risk_metrics(close_series):
+    """Annualized volatility (%) and max drawdown (%) from a price series."""
+    returns = close_series.pct_change().dropna()
+    if returns.empty:
+        return None, None
+    volatility = returns.std() * (252 ** 0.5) * 100
+    cummax = close_series.cummax()
+    drawdown = (close_series / cummax - 1) * 100
+    return volatility, drawdown.min()
+
+
+def portfolio_correlations(candidate_close, portfolio, min_overlap_days=20):
+    """
+    Correlation between a candidate's daily returns and each existing holding's
+    daily returns, over their overlapping history.
+    Returns {fund_name: (correlation, n_overlapping_days)}, skipping funds with
+    too little overlap to be meaningful.
+    """
+    candidate_returns = candidate_close.pct_change().dropna().rename("candidate")
+    results = {}
+    for fund_name in portfolio:
+        try:
+            nav_df = get_nav_history(fund_name, portfolio)
+        except Exception:
+            continue
+        fund_returns = nav_df["Close"].pct_change().dropna().rename("fund")
+        aligned = pd.concat([candidate_returns, fund_returns], axis=1, join="inner").dropna()
+        if len(aligned) >= min_overlap_days:
+            results[fund_name] = (aligned["candidate"].corr(aligned["fund"]), len(aligned))
+    return results
+
+
+# ----------------------
+# UI helpers - shared "stat card" tiles used on the Portfolio and Search pages
+# ----------------------
+def inject_stat_card_css():
+    st.markdown("""
+    <style>
+    .stat-card {
+        background: #FFFFFF;
+        border: 1px solid #D9E6DD;
+        border-radius: 14px;
+        padding: 18px 16px;
+        text-align: center;
+        box-shadow: 0 1px 2px rgba(16,32,26,0.06);
+        min-height: 132px;
+        box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+    }
+    .stat-icon { font-size: 22px; margin-bottom: 6px; }
+    .stat-label {
+        font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em;
+        text-transform: uppercase; color: #7C8B81; margin-bottom: 6px;
+    }
+    .stat-value {
+        font-size: 23px; font-weight: 700; color: #10201A; line-height: 1.25;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .stat-delta { font-size: 13px; font-weight: 600; margin-top: 6px; }
+    .stat-delta.good, .stat-value.good { color: #146138; }
+    .stat-delta.bad, .stat-value.bad { color: #B23434; }
+    @media (prefers-color-scheme: dark) {
+        .stat-card { background: #14211B; border-color: #223229; box-shadow: 0 1px 2px rgba(0,0,0,0.35); }
+        .stat-label { color: #6E8078; }
+        .stat-value { color: #EDF3EF; }
+        .stat-delta.good, .stat-value.good { color: #0CA30C; }
+        .stat-delta.bad, .stat-value.bad { color: #E66767; }
+    }
+    </style>
+    """, unsafe_allow_html=True)
+
+
+def stat_card(icon, label, value, delta=None, tone="", value_tone=""):
+    delta_html = f'<div class="stat-delta {tone}">{delta}</div>' if delta else ""
+    title_attr = html.escape(str(value), quote=True)
+    value_class = f"stat-value {value_tone}".strip()
+    return (
+        f'<div class="stat-card">'
+        f'<div class="stat-icon">{icon}</div>'
+        f'<div class="stat-label">{label}</div>'
+        f'<div class="{value_class}" title="{title_attr}">{value}</div>'
+        f'{delta_html}'
+        f'</div>'
+    )
+
 # ----------------------
 # 3. Build total portfolio over time
 # ----------------------
@@ -210,21 +501,21 @@ def plot_portfolio_with_gains(patrimonio_df, title="Patrimonio e Guadagno/Perdit
         patrimonio_df = patrimonio_df[patrimonio_df.index >= pd.to_datetime(start_date)]
 
     plt.figure(figsize=(12,6))
-    plt.plot(patrimonio_df.index, patrimonio_df["Totale"], label="Valore di Mercato", color="blue", linewidth=2)
-    plt.plot(patrimonio_df.index, patrimonio_df["Invested"], label="Capitale Investito", color="orange", linewidth=2)
+    plt.plot(patrimonio_df.index, patrimonio_df["Totale"], label="Valore di Mercato", color="#248F52", linewidth=2)
+    plt.plot(patrimonio_df.index, patrimonio_df["Invested"], label="Capitale Investito", color="#C1690E", linewidth=2, linestyle=":")
     plt.fill_between(
         patrimonio_df.index,
         patrimonio_df["Invested"],
         patrimonio_df["Totale"],
         where=patrimonio_df["Totale"] >= patrimonio_df["Invested"],
-        interpolate=True, color="green", alpha=0.3, label="Gain"
+        interpolate=True, color="#1E8449", alpha=0.25, label="Gain"
     )
     plt.fill_between(
         patrimonio_df.index,
         patrimonio_df["Totale"],
         patrimonio_df["Invested"],
         where=patrimonio_df["Totale"] < patrimonio_df["Invested"],
-        interpolate=True, color="red", alpha=0.3, label="Loss"
+        interpolate=True, color="#B23434", alpha=0.22, label="Loss"
     )
     plt.title(title)
     plt.xlabel("Data")
@@ -253,10 +544,10 @@ def plot_funds_with_gains(patrimonio_df, start_date=None):
             invested_series = patrimonio_df[invested_col]
 
         # Plot fund value
-        plt.plot(patrimonio_df.index, patrimonio_df[fund], label=f"{fund} Value", color="blue", linewidth=2)
+        plt.plot(patrimonio_df.index, patrimonio_df[fund], label=f"{fund} Value", color="#248F52", linewidth=2)
 
         # Plot invested for this fund
-        plt.plot(patrimonio_df.index, invested_series, label=f"{fund} Invested", color="orange", linewidth=2, linestyle="--")
+        plt.plot(patrimonio_df.index, invested_series, label=f"{fund} Invested", color="#C1690E", linewidth=2, linestyle=":")
 
         # Gain/Loss shading
         plt.fill_between(
@@ -264,14 +555,14 @@ def plot_funds_with_gains(patrimonio_df, start_date=None):
             invested_series,
             patrimonio_df[fund],
             where=patrimonio_df[fund] >= invested_series,
-            interpolate=True, color="green", alpha=0.3, label="Gain"
+            interpolate=True, color="#1E8449", alpha=0.25, label="Gain"
         )
         plt.fill_between(
             patrimonio_df.index,
             patrimonio_df[fund],
             invested_series,
             where=patrimonio_df[fund] < invested_series,
-            interpolate=True, color="red", alpha=0.3, label="Loss"
+            interpolate=True, color="#B23434", alpha=0.22, label="Loss"
         )
 
         plt.title(f"{fund} – Performance vs Invested")

@@ -3,7 +3,7 @@ __pycache__/
 .ipynb_checkpoints/
 
 # Real fund/ISIN mapping - reveals which funds/ETFs are held
-portfolio_config.py
+portfolio_config.json
 
 # Real trade history (quantities) and NAV price data (filenames reveal ISINs) -
 # everything in data/ is ignored except the committed templates below
