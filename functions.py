@@ -295,12 +295,8 @@ def fetch_price_history(ticker, period="5y"):
 # nonsensical returns, and its fund screener only covers mutual funds, not ETFs -
 # so "best performer" is computed ourselves from real price history instead.
 CANDIDATE_ETF_UNIVERSE = {
-    "iShares Core MSCI World": "IWDA.L",
     "Vanguard FTSE All-World": "VWCE.DE",
     "iShares Core MSCI EM IMI": "EIMI.L",
-    "Invesco QQQ (Nasdaq 100)": "QQQ",
-    "SPDR S&P 500": "SPY",
-    "iShares FTSE MIB (Italy)": "CSMIB.MI",
     "SPDR Gold Shares": "GLD",
     "iShares Core US Aggregate Bond": "AGG",
     "iShares MSCI Japan": "EWJ",
@@ -324,11 +320,15 @@ PINNED_BENCHMARKS = {
 @st.cache_data(ttl=900, show_spinner=False)
 def top_candidate_etfs(n=5, period="ytd", pinned=None):
     """
-    Best `period` performers among CANDIDATE_ETF_UNIVERSE, ranked by real price return.
-    Names in `pinned` (a name->ticker dict) are always included; the remaining slots
-    (up to n total) are filled with the next-best performers from the rest of the universe.
+    Top `n` performers among CANDIDATE_ETF_UNIVERSE, ranked by real price return,
+    plus every name in `pinned` (a name->ticker dict) added on top regardless of
+    rank or whether it's even part of the discovery universe - so fixed benchmarks
+    are always present without shrinking the n discovery slots (duplicates, if a
+    pinned name is already in the top n, are dropped).
     """
-    tickers = list(CANDIDATE_ETF_UNIVERSE.values())
+    pinned = pinned or {}
+    universe = {**CANDIDATE_ETF_UNIVERSE, **pinned}
+    tickers = list(universe.values())
     try:
         data = yf.download(tickers, period=period, group_by="ticker",
                             auto_adjust=True, progress=False, threads=True)
@@ -336,7 +336,7 @@ def top_candidate_etfs(n=5, period="ytd", pinned=None):
         return []
 
     results = {}
-    for name, ticker in CANDIDATE_ETF_UNIVERSE.items():
+    for name, ticker in universe.items():
         try:
             close = data[ticker]["Close"].dropna()
         except Exception:
@@ -346,14 +346,16 @@ def top_candidate_etfs(n=5, period="ytd", pinned=None):
         pct_change = (close.iloc[-1] / close.iloc[0] - 1) * 100
         results[name] = {"name": name, "ticker": ticker, "pct_change": pct_change}
 
-    pinned = pinned or {}
-    pinned_rows = [results[name] for name in pinned if name in results]
-    pinned_names = set(pinned)
+    ranked = sorted(
+        (r for name, r in results.items() if name in CANDIDATE_ETF_UNIVERSE),
+        key=lambda r: r["pct_change"], reverse=True
+    )
+    top_n = ranked[:n]
 
-    remaining = [r for name, r in results.items() if name not in pinned_names]
-    remaining.sort(key=lambda r: r["pct_change"], reverse=True)
+    top_names = {r["name"] for r in top_n}
+    pinned_rows = [results[name] for name in pinned if name in results and name not in top_names]
 
-    combined = pinned_rows + remaining[:max(0, n - len(pinned_rows))]
+    combined = top_n + pinned_rows
     combined.sort(key=lambda r: r["pct_change"], reverse=True)
     return combined
 
