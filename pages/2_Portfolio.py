@@ -5,7 +5,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from functions import *
 
-portfolio = load_portfolio()
+conn = get_db()
+portfolio = load_portfolio(conn)
 
 isin_to_name = {info["isin"]: name for name, info in portfolio.items()}
 
@@ -57,15 +58,15 @@ else:  # Custom
     end_date = st.sidebar.date_input("End Date", value=max_date, min_value=min_date, max_value=max_date)
 
 # --------------------------
-# Load trades CSV
+# Load trades
 # --------------------------
-csv_path = "data/acquisti_shares_new.csv"
 # Recover historical data from Yahoo
 dati_storici = get_yahoo_data(portfolio)
 
-# Build trades DataFrame from CSV
-df_trades = build_df_trades(csv_path, dati_storici, portfolio)
-dati_storici_merged = add_csv_histories(df_trades,
+# Build trades DataFrame from the database
+df_trades = build_df_trades(conn, dati_storici, portfolio)
+dati_storici_merged = add_csv_histories(conn,
+                                        df_trades,
                                         portfolio,
                                         dati_storici,
                                         isin_to_name)
@@ -405,3 +406,5 @@ for fund in portfolio_choice:
         unsafe_allow_html=True
     )
     st.altair_chart((total_line_fund + invested_line_fund + gain_fund + loss_fund).interactive(), width='stretch')
+
+conn.close()

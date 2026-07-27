@@ -1,6 +1,29 @@
--- Schema for data/budget.db (gitignored - this file is the committed structure,
--- the resulting database is personal data). Bootstrapped automatically by
--- get_budget_db() in functions.py the first time the Budget/Net Worth pages run.
+-- Schema for the app's single database (gitignored - this file is the committed
+-- structure, the resulting database is personal data). Bootstrapped automatically
+-- by get_db() in functions.py the first time any page runs, whether that's a
+-- local data/app.db file or a remote Turso database.
+
+-- Portfolio: which funds/ETFs are tracked, and the trade history against them.
+CREATE TABLE IF NOT EXISTS portfolio_funds (
+    name TEXT PRIMARY KEY,
+    ticker TEXT NOT NULL,
+    isin TEXT UNIQUE NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    purchase_date TEXT NOT NULL,                 -- ISO 'YYYY-MM-DD'
+    isin TEXT NOT NULL,
+    shares REAL NOT NULL                         -- negative shares represent a sale
+);
+
+-- Pre-2023 NAV backfill for funds not fully covered by Yahoo Finance history.
+CREATE TABLE IF NOT EXISTS fund_nav_history (
+    isin TEXT NOT NULL,
+    date TEXT NOT NULL,                          -- ISO 'YYYY-MM-DD'
+    close REAL NOT NULL,
+    PRIMARY KEY (isin, date)
+);
 
 -- Flat name->amount tables. Income rows include one-off bonuses (just another
 -- named row); expense rows include discretionary "fun money" (ditto) - both

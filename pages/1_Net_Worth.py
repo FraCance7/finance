@@ -17,7 +17,7 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-conn = get_budget_db()
+conn = get_db()
 budget_config = load_budget_config(conn)
 mortgage_config = load_mortgage_config(conn)
 projection_config = load_projection_config(conn)
@@ -27,11 +27,11 @@ liquidity_df = load_liquidity_history(conn)
 # Live investments total (from the existing Portfolio tracker - no duplicate
 # per-fund detail here, that lives on the Portfolio page)
 # --------------------------
-portfolio = load_portfolio()
+portfolio = load_portfolio(conn)
 isin_to_name = {info["isin"]: name for name, info in portfolio.items()}
 dati_storici = get_yahoo_data(portfolio)
-df_trades = build_df_trades("data/acquisti_shares_new.csv", dati_storici, portfolio)
-dati_storici_merged = add_csv_histories(df_trades, portfolio, dati_storici, isin_to_name)
+df_trades = build_df_trades(conn, dati_storici, portfolio)
+dati_storici_merged = add_csv_histories(conn, df_trades, portfolio, dati_storici, isin_to_name)
 df_portfolio, investments_total_value = compute_portfolio_value(portfolio, df_trades, dati_storici_merged)
 investments_cost_basis = df_trades["price"].sum()
 investments_net = net_of_tax_value(investments_total_value, investments_cost_basis)

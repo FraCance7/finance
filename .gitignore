@@ -2,18 +2,20 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 
-# Real fund/ISIN mapping - reveals which funds/ETFs are held
+# Streamlit secrets (Turso credentials, etc.) - never commit these
+.streamlit/secrets.toml
+
+# Superseded by data/app.db - kept locally as a backup, no longer read by the app
 portfolio_config.json
 
-# Real trade history (quantities) and NAV price data (filenames reveal ISINs) -
-# everything in data/ is ignored except the committed templates below
+# Real personal data (portfolio, trades, NAV backfill, budget/net-worth) all
+# lives in data/app.db now - everything in data/ is ignored except the
+# committed template below.
 data/*
 !data/README.md
-!data/acquisti_shares_new.example.csv
 
-# Budget/net-worth database - real income, expenses, mortgage, liquidity data.
-# data/budget_schema.sql is the committed structure; the .db it builds is not.
-!data/budget_schema.sql
+# data/app_schema.sql is the committed structure; the .db it builds is not.
+!data/app_schema.sql
 
 # Dev scratchpad notebook - its cell outputs embed real quantities/values/charts
 finance.ipynb

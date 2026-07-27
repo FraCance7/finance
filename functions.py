@@ -1,5 +1,3 @@
-import os
-import json
 import html
 import math
 import sqlite3
@@ -14,15 +12,22 @@ import matplotlib.pyplot as plt
 # ----------------------
 # 0. Portfolio config (fund/ISIN mapping) - read/write, not import-cached
 # ----------------------
-def load_portfolio(path="portfolio_config.json"):
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+def load_portfolio(conn):
+    """Fund name -> {ticker, isin} mapping, backed by the portfolio_funds table."""
+    return {
+        name: {"ticker": ticker, "isin": isin}
+        for name, ticker, isin in conn.execute("SELECT name, ticker, isin FROM portfolio_funds").fetchall()
+    }
 
 
-def save_portfolio(portfolio, path="portfolio_config.json"):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(portfolio, f, indent=4, ensure_ascii=False)
-        f.write("\n")
+def save_portfolio(conn, portfolio):
+    """Replace the full fund name -> {ticker, isin} mapping in the database."""
+    with conn:
+        conn.execute("DELETE FROM portfolio_funds")
+        conn.executemany(
+            "INSERT INTO portfolio_funds (name, ticker, isin) VALUES (?, ?, ?)",
+            [(name, info["ticker"], info["isin"]) for name, info in portfolio.items()]
+        )
 
 
 # ----------------------
@@ -77,30 +82,28 @@ def compute_portfolio_value(portfolio, df_trades, dati_storici):
 
     return df_portfolio, totale
 # ----------------------
-# 2. Load CSV & merge
+# 2. Merge fund_nav_history backfill with Yahoo data
 # ----------------------
-def merge_csv_history(info, df_yf):
+def merge_csv_history(conn, info, df_yf):
     isin = info["isin"]
 
-    # Read CSV
-    df_csv = pd.read_csv(f"data/{isin}_history.csv")
+    # Read the pre-2023 NAV backfill for this ISIN, if any
+    rows = conn.execute(
+        "SELECT date, close FROM fund_nav_history WHERE isin = ? ORDER BY date", (isin,)
+    ).fetchall()
+    df_csv = pd.DataFrame(rows, columns=["Date", "Close"])
     df_csv["Date"] = pd.to_datetime(df_csv["Date"])
     df_csv.set_index("Date", inplace=True)
-    df_csv.sort_index(inplace=True)
 
     # Keep only relevant period
     df_csv = df_csv[(df_csv.index < "2023-01-01") & (df_csv.index > "2020-12-30")]
-    df_csv.rename(columns={"NAV": "Close"}, inplace=True)
-
-    # Fix decimal separator
-    df_csv["Close"] = df_csv["Close"].astype(str).str.replace(",", ".", regex=False).astype(float)
 
     # Remove timezone if present
     if df_yf.index.tz is not None:
         df_yf = df_yf.copy()
         df_yf.index = df_yf.index.tz_localize(None)
 
-    # Merge CSV + Yahoo
+    # Merge backfill + Yahoo
     df_merged = pd.merge(
         df_csv, df_yf,
         left_index=True, right_index=True,
@@ -112,7 +115,7 @@ def merge_csv_history(info, df_yf):
 
     return df_merged
 
-def add_csv_histories(df_trades, portfolio, dati_storici, isin_to_name):
+def add_csv_histories(conn, df_trades, portfolio, dati_storici, isin_to_name):
     # Trova i fondi con almeno un acquisto prima del 2023
     fondi_pre_2023 = []
     for isin, nome in isin_to_name.items():
@@ -122,28 +125,27 @@ def add_csv_histories(df_trades, portfolio, dati_storici, isin_to_name):
             if min_date.year < 2023:
                 fondi_pre_2023.append(nome)
 
-    # Aggiunge CSV storico se disponibile
+    # Aggiunge lo storico se disponibile
     for nome in fondi_pre_2023:
-        dati_storici[nome] = merge_csv_history(portfolio[nome], dati_storici[nome])
+        dati_storici[nome] = merge_csv_history(conn, portfolio[nome], dati_storici[nome])
 
     return dati_storici
 
-def build_df_trades(csv_path, dati_storici, portfolio):
+def build_df_trades(conn, dati_storici, portfolio):
     """
-    Build a df_trades DataFrame from a CSV with shares, converting to prices using NAVs.
+    Build a df_trades DataFrame from the trades table, converting to prices using NAVs.
 
     Args:
-        csv_path (str): path to CSV with columns ['purchase_date', 'ISIN', 'shares'].
+        conn: database connection.
         dati_storici (dict): dict of {fund_name: DataFrame with 'Close'}.
         portfolio (dict): dict of {fund_name: {'isin': ..., 'ticker': ...}}.
 
     Returns:
         pd.DataFrame: df_trades with columns ['purchase_date', 'ISIN', 'shares', 'price'].
     """
-    # Load CSV
-    df_trades = pd.read_csv(csv_path, sep=';')
-    df_trades["purchase_date"] = pd.to_datetime(df_trades["purchase_date"],dayfirst=True)
-    df_trades["shares"] = df_trades["shares"].astype(str).str.replace(",", ".").astype(float)
+    rows = conn.execute("SELECT purchase_date, isin, shares FROM trades").fetchall()
+    df_trades = pd.DataFrame(rows, columns=["purchase_date", "ISIN", "shares"])
+    df_trades["purchase_date"] = pd.to_datetime(df_trades["purchase_date"])
 
     # Map ISIN → fund name
     isin_to_name = {info["isin"]: name for name, info in portfolio.items()}
@@ -178,19 +180,18 @@ def build_df_trades(csv_path, dati_storici, portfolio):
 # 2b. Add a trade from an invested amount (EUR), recovering shares from the NAV
 # ----------------------
 @st.cache_data(ttl=300, show_spinner=False)
-def get_nav_history(fund_name, portfolio, start="2020-01-01"):
+def get_nav_history(_conn, fund_name, portfolio, start="2020-01-01"):
     """
-    NAV history for a single fund: Yahoo data, merged with the local
-    <ISIN>_history.csv backfill if one exists for that fund.
+    NAV history for a single fund: Yahoo data, merged with the fund_nav_history
+    backfill if any exists for that fund. Leading underscore on `_conn` tells
+    st.cache_data not to hash the (unhashable) database connection.
     """
     info = portfolio[fund_name]
     df = yf.Ticker(info["ticker"]).history(start=start)[["Close"]]
     if not df.empty and df.index.tz is not None:
         df.index = df.index.tz_localize(None)
 
-    history_path = f"data/{info['isin']}_history.csv"
-    if os.path.exists(history_path):
-        df = merge_csv_history(info, df)
+    df = merge_csv_history(_conn, info, df)
 
     return df
 
@@ -258,19 +259,14 @@ def annualized_return(nav_df, start_date):
     return ((last_val / start_val) ** (1 / years) - 1) * 100
 
 
-def format_shares(shares):
-    """Match the trades CSV's existing number style: comma decimal, no trailing zeros."""
-    s = f"{shares:.4f}".rstrip("0").rstrip(".")
-    return s.replace(".", ",")
-
-
-def append_trade(csv_path, purchase_date, isin, shares):
-    """Append one trade row, matching the CSV's existing date/delimiter/decimal conventions."""
-    date_str = pd.to_datetime(purchase_date).strftime("%d/%m/%Y")
-    line = f"{date_str};{isin};{format_shares(shares)}"
-
-    with open(csv_path, "a", encoding="utf-8", newline="") as f:
-        f.write(f"\r\n{line}")
+def append_trade(conn, purchase_date, isin, shares):
+    """Log one trade (negative shares represent a sale)."""
+    date_str = pd.to_datetime(purchase_date).strftime("%Y-%m-%d")
+    with conn:
+        conn.execute(
+            "INSERT INTO trades (purchase_date, isin, shares) VALUES (?, ?, ?)",
+            (date_str, isin, shares)
+        )
 
 # ----------------------
 # 2c. Discover a new ISIN/ticker not yet in the portfolio
@@ -373,7 +369,7 @@ def risk_metrics(close_series):
     return volatility, drawdown.min()
 
 
-def portfolio_correlations(candidate_close, portfolio, min_overlap_days=20):
+def portfolio_correlations(conn, candidate_close, portfolio, min_overlap_days=20):
     """
     Correlation between a candidate's daily returns and each existing holding's
     daily returns, over their overlapping history.
@@ -384,7 +380,7 @@ def portfolio_correlations(candidate_close, portfolio, min_overlap_days=20):
     results = {}
     for fund_name in portfolio:
         try:
-            nav_df = get_nav_history(fund_name, portfolio)
+            nav_df = get_nav_history(conn, fund_name, portfolio)
         except Exception:
             continue
         fund_returns = nav_df["Close"].pct_change().dropna().rename("fund")
@@ -394,7 +390,7 @@ def portfolio_correlations(candidate_close, portfolio, min_overlap_days=20):
     return results
 
 
-def total_portfolio_index_series(portfolio, csv_path="data/acquisti_shares_new.csv"):
+def total_portfolio_index_series(conn, portfolio):
     """
     Hypothetical value over time of TODAY's exact share holdings (a fixed-weight
     backtest of the current portfolio mix using each fund's own NAV history).
@@ -405,15 +401,16 @@ def total_portfolio_index_series(portfolio, csv_path="data/acquisti_shares_new.c
     today's mix" series, so once indexed to 100 it's directly comparable to a
     single fund/candidate's own NAV-based performance line.
     """
-    df_trades = pd.read_csv(csv_path, sep=';')
-    df_trades["shares"] = df_trades["shares"].astype(str).str.replace(",", ".").astype(float)
+    df_trades = pd.DataFrame(
+        conn.execute("SELECT isin, shares FROM trades").fetchall(), columns=["ISIN", "shares"]
+    )
 
     contributions = {}
     for name, info in portfolio.items():
         shares_now = df_trades.loc[df_trades["ISIN"] == info["isin"], "shares"].sum()
         if shares_now == 0:
             continue
-        nav_df = get_nav_history(name, portfolio)
+        nav_df = get_nav_history(conn, name, portfolio)
         if nav_df.empty:
             continue
         contributions[name] = nav_df["Close"] * shares_now
@@ -630,12 +627,12 @@ def plot_funds_with_gains(patrimonio_df, start_date=None):
         plt.show()
 
 # ----------------------
-# 4. Budget & Net Worth (SQLite-backed)
+# 4. App database (single SQLite file locally, or Turso when configured)
 # ----------------------
-def get_budget_db(path="data/budget.db"):
-    """Open the budget database, creating/upgrading its schema from data/budget_schema.sql if needed."""
+def get_db(path="data/app.db"):
+    """Open the app's database, creating/upgrading its schema from data/app_schema.sql if needed."""
     conn = sqlite3.connect(path)
-    with open("data/budget_schema.sql", encoding="utf-8") as f:
+    with open("data/app_schema.sql", encoding="utf-8") as f:
         conn.executescript(f.read())
     # Lightweight migration for columns added after a database already existed
     # (CREATE TABLE IF NOT EXISTS above doesn't add columns to an existing table).
@@ -650,6 +647,13 @@ def get_budget_db(path="data/budget.db"):
     except sqlite3.OperationalError:
         pass  # column already exists
     return conn
+
+
+def _query_df(conn, sql):
+    """Run a SELECT and return a DataFrame - works uniformly on sqlite3 and Turso (libsql) connections."""
+    cursor = conn.execute(sql)
+    columns = [d[0] for d in cursor.description]
+    return pd.DataFrame(cursor.fetchall(), columns=columns)
 
 
 def load_budget_config(conn):
@@ -890,7 +894,7 @@ def append_bucket_spend(conn, entry_date, bucket, amount, note=""):
 
 def load_bucket_spend_log(conn):
     """All logged bucket spending as a DataFrame with a parsed `date` column."""
-    df = pd.read_sql_query("SELECT * FROM budget_spending_log", conn)
+    df = _query_df(conn, "SELECT * FROM budget_spending_log")
     df["date"] = pd.to_datetime(df["date"])
     return df
 
@@ -920,7 +924,7 @@ def append_liquidity_balance(conn, entry_date, account, balance):
 
 def load_liquidity_history(conn):
     """All logged liquidity balances as a DataFrame with a parsed `date` column."""
-    df = pd.read_sql_query("SELECT * FROM liquidity_history", conn)
+    df = _query_df(conn, "SELECT * FROM liquidity_history")
     df["date"] = pd.to_datetime(df["date"])
     return df
 

@@ -16,7 +16,7 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-conn = get_budget_db()
+conn = get_db()
 config = load_budget_config(conn)
 liquidity_df = load_liquidity_history(conn)
 
