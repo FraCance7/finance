@@ -1,6 +1,8 @@
 import os
 import json
 import html
+import math
+import sqlite3
 import streamlit as st
 import pandas as pd
 import yfinance as yf
@@ -392,9 +394,61 @@ def portfolio_correlations(candidate_close, portfolio, min_overlap_days=20):
     return results
 
 
+def total_portfolio_index_series(portfolio, csv_path="data/acquisti_shares_new.csv"):
+    """
+    Hypothetical value over time of TODAY's exact share holdings (a fixed-weight
+    backtest of the current portfolio mix using each fund's own NAV history).
+
+    This is deliberately NOT the real historical portfolio value (which is shaped
+    by *when* contributions were actually made, e.g. it jumps whenever new money
+    is added regardless of market performance) - it's a "what if I'd always held
+    today's mix" series, so once indexed to 100 it's directly comparable to a
+    single fund/candidate's own NAV-based performance line.
+    """
+    df_trades = pd.read_csv(csv_path, sep=';')
+    df_trades["shares"] = df_trades["shares"].astype(str).str.replace(",", ".").astype(float)
+
+    contributions = {}
+    for name, info in portfolio.items():
+        shares_now = df_trades.loc[df_trades["ISIN"] == info["isin"], "shares"].sum()
+        if shares_now == 0:
+            continue
+        nav_df = get_nav_history(name, portfolio)
+        if nav_df.empty:
+            continue
+        contributions[name] = nav_df["Close"] * shares_now
+
+    if not contributions:
+        return pd.Series(dtype=float, name="My Total Portfolio")
+
+    all_dates = sorted(set().union(*(s.index for s in contributions.values())))
+    wide = pd.DataFrame(index=all_dates)
+    for name, s in contributions.items():
+        wide[name] = s.reindex(all_dates).ffill()
+
+    blended = wide.sum(axis=1, min_count=len(contributions)).dropna()
+    blended.name = "My Total Portfolio"
+    return blended
+
+
 # ----------------------
-# UI helpers - shared "stat card" tiles used on the Portfolio and Search pages
+# UI helpers - shared "stat card" tiles and formatting used across pages
 # ----------------------
+def format_number(x, decimals=0):
+    """European number style: period thousands separator, comma decimal."""
+    s = f"{x:,.{decimals}f}"
+    if decimals:
+        s = s.replace(",", "§").replace(".", ",").replace("§", ".")
+    else:
+        s = s.replace(",", ".")
+    return s
+
+
+def format_eur(x, decimals=0):
+    """format_number with a euro sign prefix."""
+    return f"€ {format_number(x, decimals)}"
+
+
 def inject_stat_card_css():
     st.markdown("""
     <style>
@@ -574,3 +628,446 @@ def plot_funds_with_gains(patrimonio_df, start_date=None):
         plt.grid(True)
         plt.tight_layout()
         plt.show()
+
+# ----------------------
+# 4. Budget & Net Worth (SQLite-backed)
+# ----------------------
+def get_budget_db(path="data/budget.db"):
+    """Open the budget database, creating/upgrading its schema from data/budget_schema.sql if needed."""
+    conn = sqlite3.connect(path)
+    with open("data/budget_schema.sql", encoding="utf-8") as f:
+        conn.executescript(f.read())
+    # Lightweight migration for columns added after a database already existed
+    # (CREATE TABLE IF NOT EXISTS above doesn't add columns to an existing table).
+    try:
+        conn.execute("ALTER TABLE savings_buckets ADD COLUMN used_ytd REAL NOT NULL DEFAULT 0")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    try:
+        conn.execute("ALTER TABLE income_sources ADD COLUMN counts_13th INTEGER NOT NULL DEFAULT 1")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    return conn
+
+
+def load_budget_config(conn):
+    """Read the full budget configuration (income, expenses, savings buckets, settings)."""
+    income = {
+        name: {"amount": amount, "counts_13th": bool(counts_13th)}
+        for name, amount, counts_13th in conn.execute(
+            "SELECT name, amount, counts_13th FROM income_sources"
+        ).fetchall()
+    }
+    fixed_expenses = dict(conn.execute("SELECT category, amount FROM fixed_expenses").fetchall())
+
+    savings_buckets = {}
+    for name, monthly_rate, is_residual, round_annual_to, bonus_income_pct, invested, used_ytd in conn.execute(
+        "SELECT name, monthly_rate, is_residual, round_annual_to, bonus_income_pct, invested, used_ytd "
+        "FROM savings_buckets"
+    ).fetchall():
+        savings_buckets[name] = {
+            "monthly_rate": monthly_rate,
+            "is_residual": bool(is_residual),
+            "round_annual_to": round_annual_to,
+            "bonus_income_pct": bonus_income_pct,
+            "invested": bool(invested),
+            "used_ytd": used_ytd,
+        }
+
+    settings = dict(conn.execute("SELECT key, value FROM budget_settings").fetchall())
+
+    return {
+        "income": income,
+        "fixed_expenses": fixed_expenses,
+        "savings_buckets": savings_buckets,
+        "emergency_fund_target": settings.get("emergency_fund_target", 0.0),
+    }
+
+
+def save_budget_config(conn, config):
+    """Replace the full budget configuration in the database with `config` (same shape as load_budget_config)."""
+    with conn:
+        conn.execute("DELETE FROM income_sources")
+        conn.executemany(
+            "INSERT INTO income_sources (name, amount, counts_13th) VALUES (?, ?, ?)",
+            [(name, v["amount"], int(v["counts_13th"])) for name, v in config["income"].items()]
+        )
+
+        conn.execute("DELETE FROM fixed_expenses")
+        conn.executemany(
+            "INSERT INTO fixed_expenses (category, amount) VALUES (?, ?)",
+            list(config["fixed_expenses"].items())
+        )
+
+        conn.execute("DELETE FROM savings_buckets")
+        conn.executemany(
+            "INSERT INTO savings_buckets "
+            "(name, monthly_rate, is_residual, round_annual_to, bonus_income_pct, invested, used_ytd) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (name, b["monthly_rate"], int(b["is_residual"]), b["round_annual_to"],
+                 b["bonus_income_pct"], int(b["invested"]), b.get("used_ytd", 0.0))
+                for name, b in config["savings_buckets"].items()
+            ]
+        )
+
+        conn.execute(
+            "INSERT INTO budget_settings (key, value) VALUES ('emergency_fund_target', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (config["emergency_fund_target"],)
+        )
+
+
+def load_mortgage_config(conn):
+    """Read the mortgage/house configuration from the database."""
+    row = conn.execute(
+        "SELECT house_base_price, house_base_index, house_current_index, "
+        "loan_principal, loan_start_date, loan_term_years, loan_annual_rate "
+        "FROM mortgage_config WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        return None
+    keys = ["house_base_price", "house_base_index", "house_current_index",
+            "loan_principal", "loan_start_date", "loan_term_years", "loan_annual_rate"]
+    return dict(zip(keys, row))
+
+
+def save_mortgage_config(conn, config):
+    """Write the mortgage/house configuration to the database (single settings row)."""
+    with conn:
+        conn.execute(
+            "INSERT INTO mortgage_config "
+            "(id, house_base_price, house_base_index, house_current_index, "
+            "loan_principal, loan_start_date, loan_term_years, loan_annual_rate) "
+            "VALUES (1, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "house_base_price=excluded.house_base_price, house_base_index=excluded.house_base_index, "
+            "house_current_index=excluded.house_current_index, loan_principal=excluded.loan_principal, "
+            "loan_start_date=excluded.loan_start_date, loan_term_years=excluded.loan_term_years, "
+            "loan_annual_rate=excluded.loan_annual_rate",
+            (config["house_base_price"], config["house_base_index"], config["house_current_index"],
+             config["loan_principal"], config["loan_start_date"], config["loan_term_years"],
+             config["loan_annual_rate"])
+        )
+
+
+def load_projection_config(conn):
+    """Read the projection assumptions (return rate, horizon, Edo's fund, birth year, baselines)."""
+    row = conn.execute(
+        "SELECT expected_return_rate, projection_end_year, edo_fund_name, child_birth_year "
+        "FROM projection_config WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        return None
+    config = dict(zip(
+        ["expected_return_rate", "projection_end_year", "edo_fund_name", "child_birth_year"], row
+    ))
+    config["baselines"] = {
+        bucket: {"capital": capital, "as_of_year": as_of_year}
+        for bucket, capital, as_of_year in conn.execute(
+            "SELECT bucket, capital, as_of_year FROM projection_baselines"
+        ).fetchall()
+    }
+    return config
+
+
+def save_projection_config(conn, config):
+    """Write the projection assumptions (return rate, horizon, Edo's fund, birth year) to the database."""
+    with conn:
+        conn.execute(
+            "INSERT INTO projection_config "
+            "(id, expected_return_rate, projection_end_year, edo_fund_name, child_birth_year) "
+            "VALUES (1, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "expected_return_rate=excluded.expected_return_rate, "
+            "projection_end_year=excluded.projection_end_year, "
+            "edo_fund_name=excluded.edo_fund_name, child_birth_year=excluded.child_birth_year",
+            (config["expected_return_rate"], config["projection_end_year"],
+             config["edo_fund_name"], config["child_birth_year"])
+        )
+
+
+# ---- Budget math ----
+
+def ceiling_to(value, step):
+    """Round `value` up to the nearest multiple of `step` (Excel CEILING equivalent)."""
+    if not step:
+        return value
+    return math.ceil(value / step) * step
+
+
+def round_to_nearest(value, step):
+    """Round `value` to the nearest multiple of `step`."""
+    if not step:
+        return value
+    return round(value / step) * step
+
+
+def datedif_months(start_date, end_date=None):
+    """Whole months elapsed between two dates, matching Excel DATEDIF(...,"m")."""
+    start = pd.to_datetime(start_date)
+    end = pd.to_datetime(end_date) if end_date is not None else pd.Timestamp.today()
+    months = (end.year - start.year) * 12 + (end.month - start.month)
+    if end.day < start.day:
+        months -= 1
+    return max(months, 0)
+
+
+def months_elapsed_this_year(as_of_date=None):
+    """Whole months elapsed since Jan 1st of `as_of_date`'s year (defaults to today)."""
+    as_of = pd.to_datetime(as_of_date) if as_of_date is not None else pd.Timestamp.today()
+    year_start = pd.Timestamp(year=as_of.year, month=1, day=1)
+    return datedif_months(year_start, as_of)
+
+
+def income_total(config):
+    """Total monthly income (includes any one-off bonuses entered as their own named row)."""
+    return sum(v["amount"] for v in config["income"].values())
+
+
+def thirteenth_month_base(config):
+    """Combined income counted toward the 13th-month salary base (excludes rows unchecked as such, e.g. one-off bonuses)."""
+    return sum(v["amount"] for v in config["income"].values() if v["counts_13th"])
+
+
+def fixed_expenses_total(config):
+    """Total expenses (includes discretionary 'fun money' entered as its own named row), rounded up to the nearest 50."""
+    return ceiling_to(sum(config["fixed_expenses"].values()), 50)
+
+
+def risparmio(config):
+    """Monthly savings available to allocate across buckets: income - expenses."""
+    return income_total(config) - fixed_expenses_total(config)
+
+
+def resolve_bucket_rates(config, risparmio_amount):
+    """Each bucket's effective monthly rate, resolving the residual bucket as risparmio minus the others."""
+    buckets = config["savings_buckets"]
+    rates = {name: b["monthly_rate"] for name, b in buckets.items() if not b["is_residual"]}
+    residual_names = [name for name, b in buckets.items() if b["is_residual"]]
+    remaining = risparmio_amount - sum(rates.values())
+    for name in residual_names:
+        rates[name] = remaining
+    return rates
+
+
+def bucket_annual_budget(bucket_name, config, bucket_rates):
+    """Annual budget for one bucket: monthly_rate*12, plus its bonus top-up and/or rounding rule."""
+    bucket = config["savings_buckets"][bucket_name]
+    annual = bucket_rates[bucket_name] * 12
+    if bucket["bonus_income_pct"]:
+        annual += thirteenth_month_base(config) * bucket["bonus_income_pct"]
+    if bucket["round_annual_to"]:
+        annual = ceiling_to(annual, bucket["round_annual_to"])
+    return annual
+
+
+def bucket_target_ytd(bucket_name, config, bucket_rates, as_of_date=None):
+    """Year-to-date target for one bucket: monthly_rate * months elapsed this year, plus bonus/rounding rules."""
+    bucket = config["savings_buckets"][bucket_name]
+    months = months_elapsed_this_year(as_of_date)
+    target = bucket_rates[bucket_name] * months
+    if bucket["bonus_income_pct"]:
+        target += thirteenth_month_base(config) * bucket["bonus_income_pct"]
+    if bucket["round_annual_to"]:
+        target = ceiling_to(target, bucket["round_annual_to"])
+    return target
+
+
+# ---- Budget actuals (manual log) ----
+
+def append_bucket_spend(conn, entry_date, bucket, amount, note=""):
+    """Log one dated spend/contribution against a budget bucket."""
+    note = str(note).replace(";", ",").replace("\n", " ").replace("\r", " ")
+    with conn:
+        conn.execute(
+            "INSERT INTO budget_spending_log (date, bucket, amount, note) VALUES (?, ?, ?, ?)",
+            (pd.to_datetime(entry_date).strftime("%Y-%m-%d"), bucket, amount, note)
+        )
+
+
+def load_bucket_spend_log(conn):
+    """All logged bucket spending as a DataFrame with a parsed `date` column."""
+    df = pd.read_sql_query("SELECT * FROM budget_spending_log", conn)
+    df["date"] = pd.to_datetime(df["date"])
+    return df
+
+
+def bucket_actual_ytd(bucket_name, spend_log_df, as_of_date=None):
+    """Sum of a bucket's logged spending in the current calendar year."""
+    as_of = pd.to_datetime(as_of_date) if as_of_date is not None else pd.Timestamp.today()
+    year_start = pd.Timestamp(year=as_of.year, month=1, day=1)
+    mask = (
+        (spend_log_df["bucket"] == bucket_name)
+        & (spend_log_df["date"] >= year_start)
+        & (spend_log_df["date"] <= as_of)
+    )
+    return spend_log_df.loc[mask, "amount"].sum()
+
+
+# ---- Liquidity ----
+
+def append_liquidity_balance(conn, entry_date, account, balance):
+    """Log one dated balance for a bank account (or credit/debt ledger entry)."""
+    with conn:
+        conn.execute(
+            "INSERT INTO liquidity_history (date, account, balance) VALUES (?, ?, ?)",
+            (pd.to_datetime(entry_date).strftime("%Y-%m-%d"), account, balance)
+        )
+
+
+def load_liquidity_history(conn):
+    """All logged liquidity balances as a DataFrame with a parsed `date` column."""
+    df = pd.read_sql_query("SELECT * FROM liquidity_history", conn)
+    df["date"] = pd.to_datetime(df["date"])
+    return df
+
+
+def latest_balances(liquidity_df, as_of_date=None):
+    """Most recent logged balance per account, as of a given date."""
+    if liquidity_df.empty:
+        return {}
+    as_of = pd.to_datetime(as_of_date) if as_of_date is not None else pd.Timestamp.today()
+    df = liquidity_df[liquidity_df["date"] <= as_of]
+    if df.empty:
+        return {}
+    latest = df.sort_values(["date", "id"]).groupby("account").last()
+    return latest["balance"].to_dict()
+
+
+def total_liquidity(liquidity_df, as_of_date=None):
+    """Sum of the most recently logged balance per account, as of a given date."""
+    return sum(latest_balances(liquidity_df, as_of_date).values())
+
+
+def build_liquidity_timeseries(liquidity_df, start_date=None, end_date=None):
+    """Daily forward-filled balance per account plus a Totale column, for charting."""
+    if liquidity_df.empty:
+        return pd.DataFrame(columns=["Totale"])
+    start = pd.to_datetime(start_date) if start_date is not None else liquidity_df["date"].min()
+    end = pd.to_datetime(end_date) if end_date is not None else pd.Timestamp.today()
+    all_dates = pd.date_range(start=start, end=end)
+
+    wide = pd.DataFrame(index=all_dates)
+    for account, group in liquidity_df.groupby("account"):
+        daily = group.sort_values(["date", "id"]).groupby("date").last()["balance"]
+        wide[account] = daily.reindex(all_dates).ffill()
+
+    wide["Totale"] = wide.sum(axis=1)
+    return wide
+
+
+# ---- Mortgage ----
+
+def current_house_value(config):
+    """Index-linked house value: base price scaled by the ratio of current to base index."""
+    return config["house_base_price"] * (config["house_current_index"] / config["house_base_index"])
+
+
+def monthly_payment(principal, annual_rate, term_months):
+    """Standard level monthly mortgage payment (annuity formula)."""
+    r = annual_rate / 12
+    if r == 0:
+        return principal / term_months
+    return principal * r / (1 - (1 + r) ** -term_months)
+
+
+def mortgage_remaining_principal(payment, annual_rate, term_months, months_paid):
+    """Outstanding principal after `months_paid` payments (present value of the remaining payments)."""
+    r = annual_rate / 12
+    remaining_months = max(term_months - months_paid, 0)
+    if remaining_months == 0:
+        return 0.0
+    if r == 0:
+        return payment * remaining_months
+    return payment / r * (1 - (1 + r) ** -remaining_months)
+
+
+def mortgage_remaining_interest(payment, term_months, months_paid, remaining_principal_amount):
+    """Total interest still embedded in the remaining payments."""
+    remaining_months = max(term_months - months_paid, 0)
+    return payment * remaining_months - remaining_principal_amount
+
+
+def next_payment_split(payment, remaining_principal_amount, annual_rate):
+    """(interest, principal) portions of the very next monthly payment."""
+    r = annual_rate / 12
+    interest = remaining_principal_amount * r
+    return interest, payment - interest
+
+
+# ---- Net worth ----
+
+def net_of_tax_value(total_value, cost_basis, tax_rate=0.26):
+    """Value net of capital-gains tax, applied only to the gain (never to a loss)."""
+    gain = max(total_value - cost_basis, 0)
+    return total_value - tax_rate * gain
+
+
+# ---- Projection ----
+
+def project_bucket_growth(baseline_capital, baseline_year, annual_contribution, rate, end_year):
+    """Forward-compound one bucket's capital from a stored baseline; years before baseline_year aren't recomputed."""
+    capital = {baseline_year: baseline_capital}
+    for year in range(baseline_year + 1, end_year + 1):
+        capital[year] = capital[year - 1] * (1 + rate) + annual_contribution
+    return capital
+
+
+def reset_projection_baseline(conn, bucket, capital, as_of_date=None):
+    """Lock in a bucket's current capital as the new forward-projection starting point."""
+    as_of = pd.to_datetime(as_of_date) if as_of_date is not None else pd.Timestamp.today()
+    with conn:
+        conn.execute(
+            "INSERT INTO projection_baselines (bucket, capital, as_of_year) VALUES (?, ?, ?) "
+            "ON CONFLICT(bucket) DO UPDATE SET capital=excluded.capital, as_of_year=excluded.as_of_year",
+            (bucket, capital, as_of.year)
+        )
+
+
+def build_projection_table(budget_config, projection_config, bucket_rates=None, annual_contributions=None):
+    """
+    Year-by-year projection (Anno, Età Edo, per-invested-bucket capital, Capitale Totale)
+    through projection_end_year. `bucket_rates` optionally overrides each invested bucket's
+    expected annual return (e.g. live slider values) - falls back to projection_config's
+    global expected_return_rate for any bucket not in it. `annual_contributions` optionally
+    overrides each invested bucket's yearly contribution (e.g. live slider values) - falls
+    back to the budget's own computed bucket_annual_budget for any bucket not in it.
+    """
+    end_year = projection_config["projection_end_year"]
+    child_birth_year = projection_config["child_birth_year"]
+    default_rate = projection_config["expected_return_rate"]
+    rate_overrides = bucket_rates if bucket_rates is not None else {}
+    contribution_overrides = annual_contributions if annual_contributions is not None else {}
+
+    invested_buckets = [name for name, b in budget_config["savings_buckets"].items() if b["invested"]]
+    bucket_alloc_rates = resolve_bucket_rates(budget_config, risparmio(budget_config))
+
+    per_bucket = {}
+    min_baseline_year = end_year
+    for bucket_name in invested_buckets:
+        baseline = projection_config["baselines"].get(bucket_name, {"capital": 0.0, "as_of_year": end_year})
+        annual_contribution = contribution_overrides.get(
+            bucket_name, bucket_annual_budget(bucket_name, budget_config, bucket_alloc_rates)
+        )
+        rate = rate_overrides.get(bucket_name, default_rate)
+        per_bucket[bucket_name] = project_bucket_growth(
+            baseline["capital"], baseline["as_of_year"], annual_contribution, rate, end_year
+        )
+        min_baseline_year = min(min_baseline_year, baseline["as_of_year"])
+
+    rows = []
+    for year in range(min_baseline_year, end_year + 1):
+        row = {"Anno": year, "Età Edo": year - child_birth_year}
+        total = 0.0
+        for bucket_name in invested_buckets:
+            value = per_bucket[bucket_name].get(year)
+            row[bucket_name] = value
+            if value is not None:
+                total += value
+        row["Capitale Totale"] = total
+        rows.append(row)
+
+    return pd.DataFrame(rows)

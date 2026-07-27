@@ -11,5 +11,9 @@ data/*
 !data/README.md
 !data/acquisti_shares_new.example.csv
 
+# Budget/net-worth database - real income, expenses, mortgage, liquidity data.
+# data/budget_schema.sql is the committed structure; the .db it builds is not.
+!data/budget_schema.sql
+
 # Dev scratchpad notebook - its cell outputs embed real quantities/values/charts
 finance.ipynb

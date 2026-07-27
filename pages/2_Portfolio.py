@@ -19,6 +19,13 @@ st.markdown(
     unsafe_allow_html=True
 )
 
+link_col1, link_col2 = st.columns(2)
+with link_col1:
+    st.page_link("pages/3_Add_Investment.py", label="Add Investment", icon="➕")
+with link_col2:
+    st.page_link("pages/4_Search_New_Investment.py", label="Search New Investment", icon="🔍")
+
+st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
 
 portfolio_choice = list(portfolio.keys())
 # Define min and max dates for "All Period"
@@ -73,17 +80,6 @@ df_portfolio, totale = compute_portfolio_value(portfolio,
 # --------------------------
 # Top-level stats (for the cards)
 # --------------------------
-def format_number(x, decimals=0):
-    s = f"{x:,.{decimals}f}"
-    if decimals:
-        s = s.replace(",", "§").replace(".", ",").replace("§", ".")
-    else:
-        s = s.replace(",", ".")
-    return s
-
-def format_eur(x, decimals=0):
-    return f"€ {format_number(x, decimals)}"
-
 total_daily_change = (
     df_portfolio["Shares"] * (df_portfolio["Last Value"] - df_portfolio["Penultimate Value"])
 ).sum()

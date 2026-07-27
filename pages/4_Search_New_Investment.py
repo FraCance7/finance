@@ -19,6 +19,7 @@ from functions import (
     append_trade,
     risk_metrics,
     portfolio_correlations,
+    total_portfolio_index_series,
     inject_stat_card_css,
     stat_card,
     top_candidate_etfs,
@@ -153,7 +154,7 @@ st.markdown("<div style='height:20px'></div>", unsafe_allow_html=True)
 # --------------------------
 st.subheader("📉 Performance")
 compare_mode = st.radio(
-    "Compare against", ["None", "An existing holding", "Another candidate"], horizontal=True
+    "Compare against", ["None", "An existing holding", "Another candidate", "My total portfolio"], horizontal=True
 )
 
 series = {display_name: hist["Close"]}
@@ -183,6 +184,19 @@ elif compare_mode == "Another candidate":
             if not second_hist.empty:
                 second_label = compare_choice.get("longname") or compare_choice.get("shortname") or compare_choice["symbol"]
                 series[second_label] = second_hist["Close"]
+
+elif compare_mode == "My total portfolio":
+    st.caption(
+        "A fixed-weight backtest of your current holdings (today's shares applied to each "
+        "fund's own history) - not distorted by when you actually added money, so it's a "
+        "fair comparison against a single fund's own performance."
+    )
+    with st.spinner("Building your portfolio's blended history..."):
+        blended = total_portfolio_index_series(portfolio, csv_path)
+    if blended.empty:
+        st.info("Not enough combined history across your holdings yet to build this.")
+    else:
+        series["My Total Portfolio"] = blended
 
 combined = pd.concat(
     [s.rename(name) for name, s in series.items()], axis=1, join="inner"

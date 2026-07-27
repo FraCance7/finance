@@ -1,0 +1,72 @@
+-- Schema for data/budget.db (gitignored - this file is the committed structure,
+-- the resulting database is personal data). Bootstrapped automatically by
+-- get_budget_db() in functions.py the first time the Budget/Net Worth pages run.
+
+-- Flat name->amount tables. Income rows include one-off bonuses (just another
+-- named row); expense rows include discretionary "fun money" (ditto) - both
+-- are edited as single flat tables on the Budget page, not split structurally.
+CREATE TABLE IF NOT EXISTS income_sources (
+    name TEXT PRIMARY KEY,
+    amount REAL NOT NULL,
+    counts_13th INTEGER NOT NULL DEFAULT 1       -- counts toward the 13th-month salary base for bucket top-ups
+);
+
+CREATE TABLE IF NOT EXISTS fixed_expenses (
+    category TEXT PRIMARY KEY,
+    amount REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS savings_buckets (
+    name TEXT PRIMARY KEY,
+    monthly_rate REAL,                          -- NULL for the residual bucket
+    is_residual INTEGER NOT NULL DEFAULT 0,
+    round_annual_to REAL,
+    bonus_income_pct REAL NOT NULL DEFAULT 0,
+    invested INTEGER NOT NULL DEFAULT 0,         -- feeds the growth projection
+    used_ytd REAL NOT NULL DEFAULT 0             -- manually entered, feeds the yearly cash-flow projection
+);
+
+CREATE TABLE IF NOT EXISTS budget_settings (
+    key TEXT PRIMARY KEY,
+    value REAL
+);
+
+CREATE TABLE IF NOT EXISTS budget_spending_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT NOT NULL,                          -- ISO 'YYYY-MM-DD'
+    bucket TEXT NOT NULL,
+    amount REAL NOT NULL,
+    note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS liquidity_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT NOT NULL,
+    account TEXT NOT NULL,
+    balance REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mortgage_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),       -- single settings row
+    house_base_price REAL,
+    house_base_index REAL,
+    house_current_index REAL,
+    loan_principal REAL,
+    loan_start_date TEXT,
+    loan_term_years INTEGER,
+    loan_annual_rate REAL
+);
+
+CREATE TABLE IF NOT EXISTS projection_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),       -- single settings row
+    expected_return_rate REAL,
+    projection_end_year INTEGER,
+    edo_fund_name TEXT,
+    child_birth_year INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS projection_baselines (
+    bucket TEXT PRIMARY KEY,
+    capital REAL NOT NULL,
+    as_of_year INTEGER NOT NULL
+);
