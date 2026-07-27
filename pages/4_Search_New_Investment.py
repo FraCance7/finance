@@ -10,6 +10,7 @@ import altair as alt
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from functions import (
+    get_db,
     load_portfolio,
     save_portfolio,
     search_instruments,
@@ -32,10 +33,10 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-csv_path = "data/acquisti_shares_new.csv"
 ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
 
-portfolio = load_portfolio()
+conn = get_db()
+portfolio = load_portfolio(conn)
 isin_to_existing_name = {info["isin"]: name for name, info in portfolio.items()}
 
 query = st.text_input(
@@ -162,7 +163,7 @@ series = {display_name: hist["Close"]}
 if compare_mode == "An existing holding":
     compare_fund = st.selectbox("Which holding?", list(portfolio.keys()))
     with st.spinner("Fetching..."):
-        second_nav = get_nav_history(compare_fund, portfolio)
+        second_nav = get_nav_history(conn, compare_fund, portfolio)
     if not second_nav.empty:
         series[compare_fund] = second_nav["Close"]
 
@@ -192,7 +193,7 @@ elif compare_mode == "My total portfolio":
         "fair comparison against a single fund's own performance."
     )
     with st.spinner("Building your portfolio's blended history..."):
-        blended = total_portfolio_index_series(portfolio, csv_path)
+        blended = total_portfolio_index_series(conn, portfolio)
     if blended.empty:
         st.info("Not enough combined history across your holdings yet to build this.")
     else:
@@ -240,7 +241,7 @@ st.caption(
 )
 
 with st.spinner("Comparing with your holdings..."):
-    corr_data = portfolio_correlations(hist["Close"], portfolio)
+    corr_data = portfolio_correlations(conn, hist["Close"], portfolio)
 
 if not corr_data:
     st.info("Not enough overlapping price history with your current holdings yet to compute this.")
@@ -312,10 +313,10 @@ if submitted:
         st.error("Amount invested must be greater than 0.")
     else:
         portfolio[name] = {"ticker": symbol, "isin": isin}
-        save_portfolio(portfolio)
+        save_portfolio(conn, portfolio)
 
         with st.spinner("Fetching NAV data..."):
-            nav_df = get_nav_history(name, portfolio)
+            nav_df = get_nav_history(conn, name, portfolio)
 
         try:
             shares, nav = shares_from_amount(nav_df, purchase_date, amount_eur)
@@ -325,10 +326,12 @@ if submitted:
                 f"recorded: {e} You can retry it from the Add Investment page."
             )
         else:
-            append_trade(csv_path, purchase_date, isin, shares)
+            append_trade(conn, purchase_date, isin, shares)
             st.success(
                 f"Added **{name}** ({symbol} / {isin}) to your portfolio: "
                 f"**{shares:,.4f}** shares at NAV **{nav:,.4f} €** "
                 f"on {purchase_date.strftime('%d/%m/%Y')} (€{amount_eur:,.2f} invested). "
                 "It now appears on the main Portfolio page."
             )
+
+conn.close()
