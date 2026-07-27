@@ -630,21 +630,39 @@ def plot_funds_with_gains(patrimonio_df, start_date=None):
 # 4. App database (single SQLite file locally, or Turso when configured)
 # ----------------------
 def get_db(path="data/app.db"):
-    """Open the app's database, creating/upgrading its schema from data/app_schema.sql if needed."""
-    conn = sqlite3.connect(path)
+    """
+    Open the app's database, creating/upgrading its schema from data/app_schema.sql
+    if needed. Connects to Turso when TURSO_DATABASE_URL/TURSO_AUTH_TOKEN secrets
+    are set (st.secrets raises if no secrets.toml exists at all, hence the guard),
+    otherwise falls back to a local SQLite file.
+    """
+    try:
+        turso_url = st.secrets.get("TURSO_DATABASE_URL")
+        turso_token = st.secrets.get("TURSO_AUTH_TOKEN")
+    except Exception:
+        turso_url = turso_token = None
+
+    if turso_url and turso_token:
+        import libsql
+        conn = libsql.connect(database=turso_url, auth_token=turso_token)
+    else:
+        conn = sqlite3.connect(path)
+
     with open("data/app_schema.sql", encoding="utf-8") as f:
         conn.executescript(f.read())
     # Lightweight migration for columns added after a database already existed
     # (CREATE TABLE IF NOT EXISTS above doesn't add columns to an existing table).
+    # Caught broadly since libsql's exception hierarchy isn't guaranteed to
+    # mirror sqlite3's - the only thing that matters is "column already exists".
     try:
         conn.execute("ALTER TABLE savings_buckets ADD COLUMN used_ytd REAL NOT NULL DEFAULT 0")
         conn.commit()
-    except sqlite3.OperationalError:
+    except Exception:
         pass  # column already exists
     try:
         conn.execute("ALTER TABLE income_sources ADD COLUMN counts_13th INTEGER NOT NULL DEFAULT 1")
         conn.commit()
-    except sqlite3.OperationalError:
+    except Exception:
         pass  # column already exists
     return conn
 

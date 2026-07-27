@@ -4,3 +4,4 @@ numpy
 yfinance
 altair
 matplotlib
+libsql==0.1.11
