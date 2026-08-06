@@ -1,6 +1,7 @@
 import html
 import math
 import sqlite3
+import time
 import streamlit as st
 import pandas as pd
 import yfinance as yf
@@ -626,12 +627,32 @@ def plot_funds_with_gains(patrimonio_df, start_date=None):
         plt.tight_layout()
         plt.show()
 
+_TRANSIENT_HRANA_MARKERS = (
+    "cursor error",           # Hrana HTTP stream dropped mid-response
+    "api error",              # Turso gateway-level failure (e.g. 502 Bad Gateway)
+    "Bad Gateway",
+    "upstream forward failed",
+    "unexpected EOF",
+)
+
+
 def _is_transient_hrana_error(exc):
-    """True for libsql/Turso "cursor error" ValueErrors caused by the Hrana HTTP
-    stream dropping mid-response (e.g. "unexpected EOF during chunk size line") -
-    a transient network hiccup between Streamlit Cloud and Turso, not a real
-    SQL error."""
-    return isinstance(exc, ValueError) and "cursor error" in str(exc)
+    """True for libsql/Turso ValueErrors caused by a network/gateway hiccup
+    between Streamlit Cloud and Turso, not a real SQL error."""
+    return isinstance(exc, ValueError) and any(m in str(exc) for m in _TRANSIENT_HRANA_MARKERS)
+
+
+def _retry_transient(reconnect, attempt, retries=2, delay=0.5):
+    """Call attempt(); on a transient Hrana error, reconnect() and retry up
+    to `retries` more times (with a short backoff) before giving up."""
+    for i in range(retries + 1):
+        try:
+            return attempt()
+        except ValueError as e:
+            if i == retries or not _is_transient_hrana_error(e):
+                raise
+            reconnect()
+            time.sleep(delay)
 
 
 class _RetryingCursor:
@@ -644,34 +665,22 @@ class _RetryingCursor:
         self._kwargs = kwargs
         self._cursor = cursor
 
-    def _retry(self):
+    def _reconnect(self):
         self._conn._reconnect()
         self._cursor = self._conn._raw_execute(*self._args, **self._kwargs)
 
     @property
     def description(self):
-        try:
-            return self._cursor.description
-        except ValueError as e:
-            if not _is_transient_hrana_error(e):
-                raise
-            self._retry()
-            return self._cursor.description
+        return _retry_transient(self._reconnect, lambda: self._cursor.description)
 
     def fetchall(self):
-        try:
-            return self._cursor.fetchall()
-        except ValueError as e:
-            if not _is_transient_hrana_error(e):
-                raise
-            self._retry()
-            return self._cursor.fetchall()
+        return _retry_transient(self._reconnect, lambda: self._cursor.fetchall())
 
 
 class _RetryingConnection:
-    """Wraps a Turso (libsql) connection so a single transient Hrana network
-    hiccup doesn't crash the page - the underlying connection is recreated
-    once and the call retried."""
+    """Wraps a Turso (libsql) connection so a transient Hrana network hiccup
+    doesn't crash the page - the underlying connection is recreated and the
+    call retried a few times before giving up."""
 
     def __init__(self, connect):
         self._connect = connect
@@ -684,32 +693,14 @@ class _RetryingConnection:
         return self._conn.execute(*args, **kwargs)
 
     def execute(self, *args, **kwargs):
-        try:
-            cursor = self._raw_execute(*args, **kwargs)
-        except ValueError as e:
-            if not _is_transient_hrana_error(e):
-                raise
-            self._reconnect()
-            cursor = self._raw_execute(*args, **kwargs)
+        cursor = _retry_transient(self._reconnect, lambda: self._raw_execute(*args, **kwargs))
         return _RetryingCursor(self, args, kwargs, cursor)
 
     def executemany(self, *args, **kwargs):
-        try:
-            return self._conn.executemany(*args, **kwargs)
-        except ValueError as e:
-            if not _is_transient_hrana_error(e):
-                raise
-            self._reconnect()
-            return self._conn.executemany(*args, **kwargs)
+        return _retry_transient(self._reconnect, lambda: self._conn.executemany(*args, **kwargs))
 
     def executescript(self, *args, **kwargs):
-        try:
-            return self._conn.executescript(*args, **kwargs)
-        except ValueError as e:
-            if not _is_transient_hrana_error(e):
-                raise
-            self._reconnect()
-            return self._conn.executescript(*args, **kwargs)
+        return _retry_transient(self._reconnect, lambda: self._conn.executescript(*args, **kwargs))
 
     def commit(self):
         self._conn.commit()
