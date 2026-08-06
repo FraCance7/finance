@@ -626,6 +626,98 @@ def plot_funds_with_gains(patrimonio_df, start_date=None):
         plt.tight_layout()
         plt.show()
 
+def _is_transient_hrana_error(exc):
+    """True for libsql/Turso "cursor error" ValueErrors caused by the Hrana HTTP
+    stream dropping mid-response (e.g. "unexpected EOF during chunk size line") -
+    a transient network hiccup between Streamlit Cloud and Turso, not a real
+    SQL error."""
+    return isinstance(exc, ValueError) and "cursor error" in str(exc)
+
+
+class _RetryingCursor:
+    """Cursor proxy that re-runs its query on a fresh connection if the Hrana
+    stream drops while reading the response (see _RetryingConnection)."""
+
+    def __init__(self, conn, args, kwargs, cursor):
+        self._conn = conn
+        self._args = args
+        self._kwargs = kwargs
+        self._cursor = cursor
+
+    def _retry(self):
+        self._conn._reconnect()
+        self._cursor = self._conn._raw_execute(*self._args, **self._kwargs)
+
+    @property
+    def description(self):
+        try:
+            return self._cursor.description
+        except ValueError as e:
+            if not _is_transient_hrana_error(e):
+                raise
+            self._retry()
+            return self._cursor.description
+
+    def fetchall(self):
+        try:
+            return self._cursor.fetchall()
+        except ValueError as e:
+            if not _is_transient_hrana_error(e):
+                raise
+            self._retry()
+            return self._cursor.fetchall()
+
+
+class _RetryingConnection:
+    """Wraps a Turso (libsql) connection so a single transient Hrana network
+    hiccup doesn't crash the page - the underlying connection is recreated
+    once and the call retried."""
+
+    def __init__(self, connect):
+        self._connect = connect
+        self._conn = connect()
+
+    def _reconnect(self):
+        self._conn = self._connect()
+
+    def _raw_execute(self, *args, **kwargs):
+        return self._conn.execute(*args, **kwargs)
+
+    def execute(self, *args, **kwargs):
+        try:
+            cursor = self._raw_execute(*args, **kwargs)
+        except ValueError as e:
+            if not _is_transient_hrana_error(e):
+                raise
+            self._reconnect()
+            cursor = self._raw_execute(*args, **kwargs)
+        return _RetryingCursor(self, args, kwargs, cursor)
+
+    def executemany(self, *args, **kwargs):
+        try:
+            return self._conn.executemany(*args, **kwargs)
+        except ValueError as e:
+            if not _is_transient_hrana_error(e):
+                raise
+            self._reconnect()
+            return self._conn.executemany(*args, **kwargs)
+
+    def executescript(self, *args, **kwargs):
+        try:
+            return self._conn.executescript(*args, **kwargs)
+        except ValueError as e:
+            if not _is_transient_hrana_error(e):
+                raise
+            self._reconnect()
+            return self._conn.executescript(*args, **kwargs)
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+
 # ----------------------
 # 4. App database (single SQLite file locally, or Turso when configured)
 # ----------------------
@@ -644,7 +736,7 @@ def get_db(path="data/app.db"):
 
     if turso_url and turso_token:
         import libsql
-        conn = libsql.connect(database=turso_url, auth_token=turso_token)
+        conn = _RetryingConnection(lambda: libsql.connect(database=turso_url, auth_token=turso_token))
     else:
         conn = sqlite3.connect(path)
 
