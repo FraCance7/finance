@@ -1,7 +1,10 @@
+import base64
 import html
 import math
+import numbers
 import sqlite3
 import time
+import requests
 import streamlit as st
 import pandas as pd
 import yfinance as yf
@@ -627,88 +630,166 @@ def plot_funds_with_gains(patrimonio_df, start_date=None):
         plt.tight_layout()
         plt.show()
 
-_TRANSIENT_HRANA_MARKERS = (
-    "cursor error",           # Hrana HTTP stream dropped mid-response
-    "api error",              # Turso gateway-level failure (e.g. 502 Bad Gateway)
-    "Bad Gateway",
-    "upstream forward failed",
-    "unexpected EOF",
-)
+# The libsql package's native Hrana client turned out to be unreliable
+# against Turso (consistent "cursor error"/"502 upstream forward failed"
+# failures, reproduced both on Streamlit Cloud and locally, across libsql
+# versions) while plain HTTP requests to the same Hrana /v2/pipeline endpoint
+# succeed every time. So instead of the libsql binding, this talks to Turso
+# directly over HTTP.
+_HRANA_TRANSIENT_STATUSES = (502, 503, 504)
 
 
-def _is_transient_hrana_error(exc):
-    """True for libsql/Turso ValueErrors caused by a network/gateway hiccup
-    between Streamlit Cloud and Turso, not a real SQL error."""
-    return isinstance(exc, ValueError) and any(m in str(exc) for m in _TRANSIENT_HRANA_MARKERS)
+class HranaError(Exception):
+    """A real error reported by Turso/SQLite itself (bad SQL, constraint
+    violation, etc.) - as opposed to a network/gateway failure, which is
+    retried instead of raised."""
 
 
-def _retry_transient(reconnect, attempt, retries=4, delay=0.4):
-    """Call attempt(); on a transient Hrana error, reconnect() and retry up
-    to `retries` more times, backing off exponentially, before giving up.
-    Gateway blips (e.g. Turso's 502s) can outlast a single quick retry, so
-    this is willing to wait a few seconds total rather than fail fast."""
-    for i in range(retries + 1):
-        try:
-            return attempt()
-        except ValueError as e:
-            if i == retries or not _is_transient_hrana_error(e):
-                raise
-            reconnect()
-            time.sleep(delay * (2 ** i))
+def _encode_hrana_value(v):
+    """Encode a Python value as a Hrana typed Value. Checks numbers.Integral/Real
+    rather than int/float directly since pandas/numpy scalars (e.g. numpy.int64)
+    aren't subclasses of the builtin types but do register with those ABCs."""
+    if v is None:
+        return {"type": "null"}
+    if isinstance(v, bool):
+        return {"type": "integer", "value": str(int(v))}
+    if isinstance(v, numbers.Integral):
+        return {"type": "integer", "value": str(int(v))}
+    if isinstance(v, numbers.Real):
+        return {"type": "float", "value": float(v)}
+    if isinstance(v, bytes):
+        return {"type": "blob", "base64": base64.b64encode(v).decode("ascii")}
+    return {"type": "text", "value": str(v)}
 
 
-class _RetryingCursor:
-    """Cursor proxy that re-runs its query on a fresh connection if the Hrana
-    stream drops while reading the response (see _RetryingConnection)."""
+def _decode_hrana_value(v):
+    t = v.get("type")
+    if t == "null":
+        return None
+    if t == "integer":
+        return int(v["value"])
+    if t == "float":
+        return float(v["value"])
+    if t == "blob":
+        return base64.b64decode(v["base64"])
+    return v.get("value")
 
-    def __init__(self, conn, args, kwargs, cursor):
-        self._conn = conn
-        self._args = args
-        self._kwargs = kwargs
-        self._cursor = cursor
 
-    def _reconnect(self):
-        self._conn._reconnect()
-        self._cursor = self._conn._raw_execute(*self._args, **self._kwargs)
+class _HranaCursor:
+    """Cursor over a Hrana StmtResult - the subset of the sqlite3/libsql
+    cursor interface this codebase uses (.description, .fetchall(), .fetchone())."""
 
-    @property
-    def description(self):
-        return _retry_transient(self._reconnect, lambda: self._cursor.description)
+    def __init__(self, result):
+        self.description = [(col.get("name"), None, None, None, None, None, None) for col in result.get("cols", [])]
+        self._rows = [tuple(_decode_hrana_value(v) for v in row) for row in result.get("rows", [])]
+        self._pos = 0
 
     def fetchall(self):
-        return _retry_transient(self._reconnect, lambda: self._cursor.fetchall())
+        rows, self._pos = self._rows[self._pos:], len(self._rows)
+        return rows
+
+    def fetchone(self):
+        if self._pos >= len(self._rows):
+            return None
+        row = self._rows[self._pos]
+        self._pos += 1
+        return row
 
 
-class _RetryingConnection:
-    """Wraps a Turso (libsql) connection so a transient Hrana network hiccup
-    doesn't crash the page - the underlying connection is recreated and the
-    call retried a few times before giving up."""
+class _HranaConnection:
+    """Minimal Hrana HTTP client for Turso, replacing the libsql package for
+    the remote case. Each call is a self-contained one-shot pipeline request
+    (open + execute + close) unless inside a `with conn:` block, which keeps
+    the stream open across calls with an explicit BEGIN/COMMIT/ROLLBACK so
+    those blocks stay atomic."""
 
-    def __init__(self, connect):
-        self._connect = connect
-        self._conn = connect()
+    def __init__(self, database_url, auth_token):
+        self._auth_token = auth_token
+        origin = database_url.replace("libsql://", "https://").replace("wss://", "https://").replace("ws://", "http://")
+        self._pipeline_url = origin.rstrip("/") + "/v2/pipeline"
+        self._session = self._new_session()
+        self._baton = None
+        self._in_transaction = False
 
-    def _reconnect(self):
-        self._conn = self._connect()
+    def _new_session(self):
+        session = requests.Session()
+        session.headers["Authorization"] = f"Bearer {self._auth_token}"
+        return session
 
-    def _raw_execute(self, *args, **kwargs):
-        return self._conn.execute(*args, **kwargs)
+    def _post(self, body, retries=4, delay=0.4):
+        """POST to the pipeline endpoint, retrying network/gateway failures
+        (not real errors) with a fresh session and exponential backoff."""
+        for i in range(retries + 1):
+            try:
+                resp = self._session.post(self._pipeline_url, json=body, timeout=30)
+                if resp.status_code not in _HRANA_TRANSIENT_STATUSES:
+                    resp.raise_for_status()
+                    return resp
+                exc = requests.exceptions.HTTPError(f"{resp.status_code} {resp.reason}", response=resp)
+            except requests.exceptions.RequestException as e:
+                exc = e
+            if i == retries:
+                raise exc
+            self._session.close()
+            self._session = self._new_session()
+            time.sleep(delay * (2 ** i))
 
-    def execute(self, *args, **kwargs):
-        cursor = _retry_transient(self._reconnect, lambda: self._raw_execute(*args, **kwargs))
-        return _RetryingCursor(self, args, kwargs, cursor)
+    def _pipeline(self, stream_requests):
+        resp = self._post({"baton": self._baton, "requests": stream_requests})
+        data = resp.json()
+        self._baton = data.get("baton")
+        if data.get("base_url"):
+            self._pipeline_url = data["base_url"].rstrip("/") + "/v2/pipeline"
+        results = data["results"]
+        for r in results:
+            if r["type"] == "error":
+                raise HranaError(r["error"].get("message", str(r["error"])))
+        return results
 
-    def executemany(self, *args, **kwargs):
-        return _retry_transient(self._reconnect, lambda: self._conn.executemany(*args, **kwargs))
+    def _run(self, stream_requests):
+        if not self._in_transaction:
+            self._baton = None
+            stream_requests = [*stream_requests, {"type": "close"}]
+        return self._pipeline(stream_requests)
 
-    def executescript(self, *args, **kwargs):
-        return _retry_transient(self._reconnect, lambda: self._conn.executescript(*args, **kwargs))
+    def execute(self, sql, params=None):
+        stmt = {"sql": sql, "want_rows": True}
+        if params:
+            stmt["args"] = [_encode_hrana_value(p) for p in params]
+        results = self._run([{"type": "execute", "stmt": stmt}])
+        return _HranaCursor(results[0]["response"]["result"])
+
+    def executemany(self, sql, seq_of_params):
+        stream_requests = [
+            {"type": "execute", "stmt": {"sql": sql, "args": [_encode_hrana_value(p) for p in params], "want_rows": False}}
+            for params in seq_of_params
+        ]
+        self._run(stream_requests)
+
+    def executescript(self, script):
+        self._run([{"type": "sequence", "sql": script}])
 
     def commit(self):
-        self._conn.commit()
+        pass  # each one-shot call already committed; `with conn:` commits explicitly on __exit__
 
     def close(self):
-        self._conn.close()
+        self._session.close()
+
+    def __enter__(self):
+        self._in_transaction = True
+        self._baton = None
+        self._pipeline([{"type": "execute", "stmt": {"sql": "BEGIN"}}])
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self._pipeline([
+                {"type": "execute", "stmt": {"sql": "ROLLBACK" if exc_type else "COMMIT"}},
+                {"type": "close"},
+            ])
+        finally:
+            self._in_transaction = False
+        return False
 
 
 # ----------------------
@@ -728,8 +809,7 @@ def get_db(path="data/app.db"):
         turso_url = turso_token = None
 
     if turso_url and turso_token:
-        import libsql
-        conn = _RetryingConnection(lambda: libsql.connect(database=turso_url, auth_token=turso_token))
+        conn = _HranaConnection(turso_url, turso_token)
     else:
         conn = sqlite3.connect(path)
 
@@ -753,7 +833,7 @@ def get_db(path="data/app.db"):
 
 
 def _query_df(conn, sql):
-    """Run a SELECT and return a DataFrame - works uniformly on sqlite3 and Turso (libsql) connections."""
+    """Run a SELECT and return a DataFrame - works uniformly on sqlite3 and Turso (Hrana) connections."""
     cursor = conn.execute(sql)
     columns = [d[0] for d in cursor.description]
     return pd.DataFrame(cursor.fetchall(), columns=columns)
