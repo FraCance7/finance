@@ -642,9 +642,11 @@ def _is_transient_hrana_error(exc):
     return isinstance(exc, ValueError) and any(m in str(exc) for m in _TRANSIENT_HRANA_MARKERS)
 
 
-def _retry_transient(reconnect, attempt, retries=2, delay=0.5):
+def _retry_transient(reconnect, attempt, retries=4, delay=0.4):
     """Call attempt(); on a transient Hrana error, reconnect() and retry up
-    to `retries` more times (with a short backoff) before giving up."""
+    to `retries` more times, backing off exponentially, before giving up.
+    Gateway blips (e.g. Turso's 502s) can outlast a single quick retry, so
+    this is willing to wait a few seconds total rather than fail fast."""
     for i in range(retries + 1):
         try:
             return attempt()
@@ -652,7 +654,7 @@ def _retry_transient(reconnect, attempt, retries=2, delay=0.5):
             if i == retries or not _is_transient_hrana_error(e):
                 raise
             reconnect()
-            time.sleep(delay)
+            time.sleep(delay * (2 ** i))
 
 
 class _RetryingCursor:
