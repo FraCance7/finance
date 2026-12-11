@@ -279,11 +279,10 @@ if save_clicked:
     }
     save_budget_config(conn, new_config)
 
-    today = date.today()
-    for _, row in liquidity_editor.iterrows():
-        account = str(row["Account"]).strip()
-        if account and pd.notna(row["Amount"]):
-            append_liquidity_balance(conn, today, account, float(row["Amount"]))
+    save_liquidity_balances(
+        conn, date.today(), _from_editor_df(liquidity_editor, "Account"),
+        liquidity_df_initial["Account"],
+    )
 
     st.success("Saved.")
     st.rerun()

@@ -829,6 +829,10 @@ def get_db(path="data/app.db"):
         conn.commit()
     except Exception:
         pass  # column already exists
+    liquidity_columns = {row[1] for row in conn.execute("PRAGMA table_info(liquidity_history)").fetchall()}
+    if "is_deleted" not in liquidity_columns:
+        conn.execute("ALTER TABLE liquidity_history ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
     return conn
 
 
@@ -1105,6 +1109,22 @@ def append_liquidity_balance(conn, entry_date, account, balance):
         )
 
 
+def save_liquidity_balances(conn, entry_date, balances, previous_accounts):
+    """Save edited balances and dated removals without erasing earlier history."""
+    entry_date = pd.to_datetime(entry_date).strftime("%Y-%m-%d")
+    rows = [(entry_date, account, balance, 0) for account, balance in balances.items()]
+    rows.extend(
+        (entry_date, account, 0.0, 1)
+        for account in set(previous_accounts) - balances.keys()
+    )
+    if rows:
+        with conn:
+            conn.executemany(
+                "INSERT INTO liquidity_history (date, account, balance, is_deleted) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+
+
 def load_liquidity_history(conn):
     """All logged liquidity balances as a DataFrame with a parsed `date` column."""
     df = _query_df(conn, "SELECT * FROM liquidity_history")
@@ -1121,6 +1141,8 @@ def latest_balances(liquidity_df, as_of_date=None):
     if df.empty:
         return {}
     latest = df.sort_values(["date", "id"]).groupby("account").last()
+    if "is_deleted" in latest.columns:
+        latest = latest[latest["is_deleted"] == 0]
     return latest["balance"].to_dict()
 
 

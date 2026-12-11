@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS liquidity_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     date TEXT NOT NULL,
     account TEXT NOT NULL,
-    balance REAL NOT NULL
+    balance REAL NOT NULL,
+    is_deleted INTEGER NOT NULL DEFAULT 0       -- dated removal; balance is zero, earlier history remains
 );
 
 CREATE TABLE IF NOT EXISTS mortgage_config (
