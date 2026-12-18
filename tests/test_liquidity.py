@@ -45,6 +45,7 @@ class LiquidityTests(unittest.TestCase):
             with sqlite3.connect(path) as conn:
                 conn.execute("CREATE TABLE liquidity_history (id INTEGER PRIMARY KEY, date TEXT NOT NULL, account TEXT NOT NULL, balance REAL NOT NULL)")
                 conn.execute("INSERT INTO liquidity_history VALUES (1, '2026-01-01', 'Bank', 100)")
+            conn.close()
             with patch.object(app.st, "secrets", {}):
                 for _ in range(2):
                     conn = app.get_db(path)

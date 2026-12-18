@@ -95,3 +95,35 @@ CREATE TABLE IF NOT EXISTS projection_baselines (
     capital REAL NOT NULL,
     as_of_year INTEGER NOT NULL
 );
+
+-- Frozen investment plans are independent of dated actuals and forecast previews.
+CREATE TABLE IF NOT EXISTS investment_plans (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_on TEXT NOT NULL,
+    source TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS investment_plan_buckets (
+    plan_id TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    annual_return REAL NOT NULL,
+    annual_contribution REAL NOT NULL,
+    PRIMARY KEY (plan_id, bucket)
+);
+
+CREATE TABLE IF NOT EXISTS investment_plan_targets (
+    plan_id TEXT NOT NULL,
+    target_date TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    capital REAL NOT NULL,
+    PRIMARY KEY (plan_id, target_date, bucket)
+);
+
+CREATE TABLE IF NOT EXISTS investment_actuals (
+    as_of_date TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    capital REAL NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (as_of_date, bucket)
+);

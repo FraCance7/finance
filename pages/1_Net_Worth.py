@@ -9,6 +9,7 @@ import altair as alt
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from functions import *
+from investment_plan_ui import render_investment_plan
 
 st.set_page_config(page_title="Net Worth", layout="wide")
 st.markdown("<style>.block-container { padding-top: 2rem; }</style>", unsafe_allow_html=True)
@@ -80,118 +81,7 @@ with c4:
 
 st.markdown("<div style='height:20px'></div>", unsafe_allow_html=True)
 
-# --------------------------
-# Projection
-# --------------------------
-st.subheader("📈 Investment Projection")
-
-if not projection_config:
-    st.info("No projection settings configured yet.")
-else:
-    # Reserve a spot for the year picker + Projected Capital card - filled in after
-    # proj_table is built below, so it reflects the live rate sliders while still
-    # rendering right under the title.
-    projected_capital_placeholder = st.container()
-    st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
-
-    invested_bucket_names_proj = [name for name, b in budget_config["savings_buckets"].items() if b["invested"]]
-    live_rates = {}
-    live_contributions = {}
-    if invested_bucket_names_proj:
-        default_rate = projection_config["expected_return_rate"]
-        bucket_alloc_rates_proj = resolve_bucket_rates(budget_config, risparmio(budget_config))
-        default_contributions = {
-            name: bucket_annual_budget(name, budget_config, bucket_alloc_rates_proj)
-            for name in invested_bucket_names_proj
-        }
-
-        st.caption("Adjust each bucket's yearly investment and expected annual return to see the projection update live.")
-
-        for bucket_name in invested_bucket_names_proj:
-            st.markdown(f"**{bucket_name}**")
-            amount_col, rate_col = st.columns(2)
-
-            with amount_col:
-                default_amount = default_contributions[bucket_name]
-                max_amount = float(max(5000.0, ceiling_to(default_amount * 4, 1000)))
-                amount = st.slider(
-                    "💶 Yearly investment (€)", 0.0, max_amount, float(default_amount),
-                    step=100.0, format="€ %.0f", key=f"contribution_slider_{bucket_name}"
-                )
-                live_contributions[bucket_name] = amount
-
-            with rate_col:
-                pct = st.slider(
-                    "📈 Expected annual return", 0, 30, int(round(default_rate * 100)),
-                    format="%d%%", key=f"rate_slider_{bucket_name}"
-                )
-                live_rates[bucket_name] = pct / 100.0
-
-            st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
-
-    proj_table = build_projection_table(
-        budget_config, projection_config, bucket_rates=live_rates, annual_contributions=live_contributions
-    )
-    if proj_table.empty:
-        with projected_capital_placeholder:
-            st.info(
-                "No invested buckets configured yet - mark a savings bucket as "
-                "'feeds the projection' on the Budget page."
-            )
-    else:
-        available_years = proj_table["Anno"].tolist()
-        with projected_capital_placeholder:
-            selected_year = st.select_slider(
-                "Year", options=available_years, value=available_years[-1], key="projection_year_select"
-            )
-            selected_capital = proj_table.loc[proj_table["Anno"] == selected_year, "Capitale Totale"].iloc[0]
-            st.markdown(stat_card(
-                "🔮", f"Projected Capital ({selected_year})", format_eur(selected_capital)
-            ), unsafe_allow_html=True)
-
-        invested_buckets = [c for c in proj_table.columns if c not in ("Anno", "Età Edo", "Capitale Totale")]
-        series_names = invested_buckets + ["Capitale Totale"]
-        series_labels = {"Capitale Totale": "Overall Capital"}
-
-        color_map = {"Overall Capital": "#248F52"}
-        other_colors = ["#2E6FC2", "#C1690E", "#9A4A0D", "#6E8078"]
-        for i, name in enumerate(invested_buckets):
-            color_map[name] = other_colors[i % len(other_colors)]
-        color_scale = alt.Scale(domain=list(color_map.keys()), range=list(color_map.values()))
-
-        melted = proj_table.melt(
-            id_vars=["Anno", "Età Edo"], value_vars=series_names,
-            var_name="Series", value_name="Capitale"
-        )
-        melted["Series"] = melted["Series"].replace(series_labels)
-        melted["Value"] = melted["Capitale"].apply(lambda v: format_eur(v))
-        current_year = pd.Timestamp.today().year
-        melted["Period"] = melted["Anno"].apply(lambda y: "Actual" if y <= current_year else "Projected")
-
-        tooltip_fields = [
-            alt.Tooltip("Series:N", title="Series"),
-            alt.Tooltip("Anno:O", title="Year"),
-            alt.Tooltip("Value:N", title="Value"),
-        ]
-
-        actual_layer = alt.Chart(melted).transform_filter(
-            alt.datum.Period == "Actual"
-        ).mark_line(strokeWidth=2.5, point=True).encode(
-            x=alt.X("Anno:O", title="Year"),
-            y=alt.Y("Capitale:Q", title="€"),
-            color=alt.Color("Series:N", scale=color_scale,
-                             legend=alt.Legend(title=None, orient="bottom", direction="horizontal")),
-            tooltip=tooltip_fields
-        )
-        projected_layer = alt.Chart(melted).transform_filter(
-            alt.datum.Period == "Projected"
-        ).mark_line(strokeWidth=2.5, point=True, opacity=0.7).encode(
-            x=alt.X("Anno:O", title="Year"),
-            y=alt.Y("Capitale:Q", title="€"),
-            color=alt.Color("Series:N", scale=color_scale, legend=None),
-            tooltip=tooltip_fields
-        )
-        st.altair_chart((actual_layer + projected_layer).interactive(), width='stretch')
+render_investment_plan(conn, projection_config, budget_config)
 
 st.markdown("<div style='height:20px'></div>", unsafe_allow_html=True)
 

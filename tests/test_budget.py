@@ -28,6 +28,7 @@ class ThirteenthMonthTests(unittest.TestCase):
             with sqlite3.connect(path) as conn:
                 conn.execute("CREATE TABLE income_sources (name TEXT PRIMARY KEY, amount REAL NOT NULL, counts_13th INTEGER NOT NULL DEFAULT 1)")
                 conn.execute("INSERT INTO income_sources VALUES ('Person A', 2000, 1)")
+            conn.close()
             with patch.object(app.st, "secrets", {}):
                 for included_year in (2026, None):
                     conn = app.get_db(path)
