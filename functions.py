@@ -829,6 +829,10 @@ def get_db(path="data/app.db"):
         conn.commit()
     except Exception:
         pass  # column already exists
+    income_columns = {row[1] for row in conn.execute("PRAGMA table_info(income_sources)").fetchall()}
+    if "thirteenth_in_liquidity_year" not in income_columns:
+        conn.execute("ALTER TABLE income_sources ADD COLUMN thirteenth_in_liquidity_year INTEGER")
+        conn.commit()
     liquidity_columns = {row[1] for row in conn.execute("PRAGMA table_info(liquidity_history)").fetchall()}
     if "is_deleted" not in liquidity_columns:
         conn.execute("ALTER TABLE liquidity_history ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
@@ -846,9 +850,10 @@ def _query_df(conn, sql):
 def load_budget_config(conn):
     """Read the full budget configuration (income, expenses, savings buckets, settings)."""
     income = {
-        name: {"amount": amount, "counts_13th": bool(counts_13th)}
-        for name, amount, counts_13th in conn.execute(
-            "SELECT name, amount, counts_13th FROM income_sources"
+        name: {"amount": amount, "counts_13th": bool(counts_13th),
+               "thirteenth_in_liquidity_year": included_year}
+        for name, amount, counts_13th, included_year in conn.execute(
+            "SELECT name, amount, counts_13th, thirteenth_in_liquidity_year FROM income_sources"
         ).fetchall()
     }
     fixed_expenses = dict(conn.execute("SELECT category, amount FROM fixed_expenses").fetchall())
@@ -882,8 +887,9 @@ def save_budget_config(conn, config):
     with conn:
         conn.execute("DELETE FROM income_sources")
         conn.executemany(
-            "INSERT INTO income_sources (name, amount, counts_13th) VALUES (?, ?, ?)",
-            [(name, v["amount"], int(v["counts_13th"])) for name, v in config["income"].items()]
+            "INSERT INTO income_sources (name, amount, counts_13th, thirteenth_in_liquidity_year) VALUES (?, ?, ?, ?)",
+            [(name, v["amount"], int(v["counts_13th"]), v.get("thirteenth_in_liquidity_year"))
+             for name, v in config["income"].items()]
         )
 
         conn.execute("DELETE FROM fixed_expenses")
@@ -1016,6 +1022,15 @@ def months_elapsed_this_year(as_of_date=None):
 def income_total(config):
     """Total monthly income (includes any one-off bonuses entered as their own named row)."""
     return sum(v["amount"] for v in config["income"].values())
+
+
+def pending_thirteenth_month_income(config, year=None):
+    """Eligible 13th-month salaries not yet included in this year's liquidity."""
+    year = datetime.today().year if year is None else year
+    return sum(
+        v["amount"] for v in config["income"].values()
+        if v["counts_13th"] and v.get("thirteenth_in_liquidity_year") != year
+    )
 
 
 def thirteenth_month_base(config):

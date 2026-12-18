@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS fund_nav_history (
 CREATE TABLE IF NOT EXISTS income_sources (
     name TEXT PRIMARY KEY,
     amount REAL NOT NULL,
-    counts_13th INTEGER NOT NULL DEFAULT 1       -- counts toward the 13th-month salary base for bucket top-ups
+    counts_13th INTEGER NOT NULL DEFAULT 1,      -- counts toward the 13th-month salary base for bucket top-ups
+    thirteenth_in_liquidity_year INTEGER        -- year whose 13th-month salary is already in liquidity
 );
 
 CREATE TABLE IF NOT EXISTS fixed_expenses (

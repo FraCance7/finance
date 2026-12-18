@@ -19,6 +19,7 @@ st.markdown(
 conn = get_db()
 config = load_budget_config(conn)
 liquidity_df = load_liquidity_history(conn)
+current_year = date.today().year
 
 
 def _to_editor_df(d, name_col):
@@ -37,8 +38,10 @@ def _from_editor_df(df, name_col):
 
 def _to_income_editor_df(d):
     df = pd.DataFrame(
-        [{"Category": k, "Amount": v["amount"], "13th Month": v["counts_13th"]} for k, v in d.items()],
-        columns=["Category", "Amount", "13th Month"]
+        [{"Category": k, "Amount": v["amount"], "13th Month": v["counts_13th"],
+          "13th Already in Liquidity": v.get("thirteenth_in_liquidity_year") == current_year}
+         for k, v in d.items()],
+        columns=["Category", "Amount", "13th Month", "13th Already in Liquidity"]
     )
     return df.sort_values("Amount", ascending=False, ignore_index=True)
 
@@ -51,6 +54,10 @@ def _from_income_editor_df(df):
             out[name] = {
                 "amount": float(row["Amount"]),
                 "counts_13th": bool(row["13th Month"]) if pd.notna(row["13th Month"]) else True,
+                "thirteenth_in_liquidity_year": (
+                    current_year if pd.notna(row["13th Already in Liquidity"])
+                    and bool(row["13th Already in Liquidity"]) else None
+                ),
             }
     return out
 
@@ -88,6 +95,12 @@ with st.expander("Budget Details", expanded=False):
             "13th Month": st.column_config.CheckboxColumn(
                 "13th Month", default=True,
                 help="Counts toward the combined salary base used for buckets' 13th-month top-up."
+            ),
+            "13th Already in Liquidity": st.column_config.CheckboxColumn(
+                f"13th already in liquidity ({current_year})", default=False,
+                help="Check if this income's 13th-month salary is already included in Current Liquidity. "
+                     "It will not be added again to the projected bank account. Applies only to this year; "
+                     "annual bucket budgets are unchanged."
             ),
         },
         key="income_editor"
@@ -221,13 +234,14 @@ remaining_bucket_budget = used_editor["Remaining"].sum()
 
 # Projected Bank Account: today's liquidity, plus ordinary monthly savings still to
 # come for the REST of the year (today's liquidity already reflects whatever
-# accumulated Jan-now, so only the remaining months count here), plus the 13th-month
-# salary itself (a one-off lump sum, not scaled by remaining_months), plus whatever
-# bucket budget is still unspent (it hasn't left the bank yet, so it still counts as
-# cash on hand - it's not treated as a committed future outflow).
+# accumulated Jan-now, so only the remaining months count here), plus eligible
+# 13th-month salaries not already included in this year's current liquidity.
 remaining_months = 12 - months_elapsed_this_year()
+pending_thirteenth_live = pending_thirteenth_month_income(
+    {"income": _from_income_editor_df(income_editor)}, current_year
+)
 projected_bank_account = (
-    liquidity_live + (savings_live * remaining_months) + thirteenth_base_live
+    liquidity_live + (savings_live * remaining_months) + pending_thirteenth_live
 )
 # Available Liquidity (End of Year): the same figure with the emergency fund set aside again.
 available_liquidity_eoy = projected_bank_account - emergency_target - remaining_bucket_budget
